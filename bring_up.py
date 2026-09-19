@@ -3,21 +3,33 @@
 bring_up.py -- LibreSDR (PlutoSDR-class, Zynq 7020 + AD9361, 2x2 MIMO) bring-up
 and diagnostics tool for a passive coherent radar (PCR) front end.
 
-THIS TOOL DOES NOT DO RADAR PROCESSING. It exists to answer one question before
-you write a single line of correlation/ambiguity-function code: "is the hardware
-actually configured and behaving the way the radar chain needs it to?"
-
 =========================== RUN ORDER ===========================
+    0. doctor     -- preflight: interpreter, driver, board, disk, session.
+                     Run it the night before AND on arrival.
     1. sweep      -- confirm you can see RF at all, find the LTE carrier.
+                     Saves the winning LO to the session file.
     2. gains      -- set hardwaregain so neither channel clips / is starved.
+                     Saves the settled gains to the session file.
     3. mapping    -- confirm which logical channel (0/1) is which SMA port.
-    4. coherence  -- THE GO/NO-GO GATE. If this fails, nothing built on top
-                     of this front end (correlation, Doppler, ambiguity
-                     function) will produce a meaningful result, because
-                     passive radar correlates a reference channel against a
-                     surveillance channel and assumes their relative
-                     amplitude/phase is stable. Do not skip this.
+                     With --disconnected, concludes and saves the mapping.
+    4. coherence  -- THE GO/NO-GO GATE, in two parts. Phase coherence says
+                     the two RX chains share a clock. Inter-channel
+                     coherence says whether clutter cancellation can do
+                     anything -- and on 2026-09-19 the first passed while
+                     the second sat at 0.2-0.6, which is why every
+                     moving-target trial that day came back empty.
+    5. monitor    -- live coherence while you aim the reference antenna.
+                     This is the highest-leverage thing in the tool.
+    6. capture    -- record radar I/Q, streamed to disk, duration-capped.
+    7. analyze    -- run the validated processing chain over a capture.
+                     Needs no radio, so it works on any laptop Python.
 ===================================================================
+
+Modes 0-6 talk to the radio. `analyze`, `selftest` and `--help` do not, and
+deliberately do not import pyadi-iio, so they run without the conda env.
+
+Radar signal processing lives in pcr_dsp.py, not here -- that module is
+hardware-free and carries its own self-test suite (`python3 pcr_dsp.py`).
 
 Environment this was built and verified against (see comments below for the
 one gotcha that isn't obvious): Apple Silicon Mac, libiio v0.25 + libad9361-iio
@@ -25,11 +37,15 @@ built from source into /opt/homebrew as plain dylibs, board at ip:192.168.3.1
 over Ethernet, 10 MSPS sustained throughput ceiling for 2x2 MIMO over this link.
 
 Usage:
+    python3 bring_up.py doctor
     python3 bring_up.py sweep
-    python3 bring_up.py gains --lo 1842.5e6
+    python3 bring_up.py gains                      # LO comes from the session file
     python3 bring_up.py mapping --label baseline
-    python3 bring_up.py mapping --label chan0-disconnected
+    python3 bring_up.py mapping --label ref-off --disconnected reference
     python3 bring_up.py coherence --duration 1.0
+    python3 bring_up.py monitor                    # aim the antenna against this
+    python3 bring_up.py capture --duration 30 --label walk-3m
+    python3 bring_up.py analyze captures/capture_walk-3m_20260921_141500
 
 Run `python3 bring_up.py <mode> --help` for mode-specific options. Every mode
 also inherits the global options (--uri, --sample-rate, --gain0, --gain1, ...)
@@ -83,29 +99,72 @@ def _bootstrap_macos_dylibs():
 
 _bootstrap_macos_dylibs()
 
-try:
-    import adi
-    import iio
-except Exception as e:  # noqa: BLE001 -- deliberately broad, this is a startup diagnostic
-    sys.stderr.write(
-        "\n"
-        "Could not import pyadi-iio / libiio.\n"
-        f"  Underlying error: {type(e).__name__}: {e}\n\n"
-        "This is almost always one of:\n"
-        "  1. libiio.dylib isn't on the dynamic linker's search path.\n"
-        "     Fix:  export DYLD_LIBRARY_PATH=/opt/homebrew/lib\n"
-        "     (this script tries to set that automatically before importing,\n"
-        "     so if you're seeing this, check the file actually exists there:\n"
-        "     ls -la /opt/homebrew/lib/libiio*.dylib)\n"
-        "  2. libiio / libad9361-iio / pyadi-iio aren't installed in THIS\n"
-        "     Python's environment. Check: pip show pyadi-iio pylibiio\n"
-        "  3. The dylib's install_name/id is broken (rare, only if you hand-\n"
-        "     built it unusually). Check: otool -L /opt/homebrew/lib/libiio.dylib\n"
-        "     and compare against: install_name_tool -id <path> <path>\n"
-    )
-    sys.exit(1)
+# ---------------------------------------------------------------------------
+# pyadi-iio is imported LAZILY, on the first mode that actually needs a radio.
+#
+# It used to be imported at module scope, which meant every mode -- including
+# ones that only read files off disk -- died on a machine without the conda
+# env that has pyadi-iio in it. That is the single most common friction in
+# README step 3, and it bit hardest exactly when it was least welcome: sitting
+# down to re-analyse a capture and getting a driver error from a tool that was
+# never going to touch the radio.
+#
+# So: `analyze`, `selftest` and `--help` now run in any Python with
+# numpy+scipy. Only sweep/gains/mapping/coherence/monitor/capture call
+# require_hardware(), and they fail with the full diagnostic below.
+# ---------------------------------------------------------------------------
+adi = None
+
+
+def try_import_hardware():
+    """Attempt the pyadi-iio import. Returns (ok, error_or_None), prints nothing.
+
+    Separate from require_hardware() so `doctor` can report the driver state as
+    one line among many rather than dumping a full diagnostic to stderr in the
+    middle of a checklist.
+    """
+    global adi
+    if adi is not None:
+        return True, None
+    try:
+        import adi as _adi
+        import iio  # noqa: F401 -- imported to surface libiio problems here, not later
+    except Exception as e:  # noqa: BLE001 -- deliberately broad, this is a startup diagnostic
+        return False, e
+    adi = _adi
+    return True, None
+
+
+def require_hardware():
+    """Import pyadi-iio, or exit with the full 'why did this fail' diagnostic."""
+    ok, e = try_import_hardware()
+    if not ok:
+        sys.stderr.write(
+            "\n"
+            "Could not import pyadi-iio / libiio.\n"
+            f"  Underlying error: {type(e).__name__}: {e}\n\n"
+            "This mode needs the radio. (Modes that only read files -- analyze,\n"
+            "selftest -- run fine without it, in any Python with numpy+scipy.)\n\n"
+            "This is almost always one of:\n"
+            "  1. libiio.dylib isn't on the dynamic linker's search path.\n"
+            "     Fix:  export DYLD_LIBRARY_PATH=/opt/homebrew/lib\n"
+            "     (this script tries to set that automatically before importing,\n"
+            "     so if you're seeing this, check the file actually exists there:\n"
+            "     ls -la /opt/homebrew/lib/libiio*.dylib)\n"
+            "  2. libiio / libad9361-iio / pyadi-iio aren't installed in THIS\n"
+            "     Python's environment. Check: pip show pyadi-iio pylibiio\n"
+            "     Or use the conda interpreter directly:\n"
+            "     /opt/homebrew/Caskroom/miniforge/base/bin/python3 bring_up.py ...\n"
+            "  3. The dylib's install_name/id is broken (rare, only if you hand-\n"
+            "     built it unusually). Check: otool -L /opt/homebrew/lib/libiio.dylib\n"
+            "     and compare against: install_name_tool -id <path> <path>\n"
+        )
+        sys.exit(1)
+    return adi
+
 
 import argparse
+import dataclasses
 import datetime
 import json
 import shutil
@@ -118,6 +177,8 @@ matplotlib.use("Agg")  # headless: we only ever save PNGs, never pop a window
 import matplotlib.pyplot as plt
 
 from scipy import signal
+
+import pcr_dsp as dsp
 
 
 # =============================================================================
@@ -143,19 +204,128 @@ MAX_SAFE_SAMPLE_RATE_HZ = 10e6
 # no reason to inflate to complex128/float32 on disk). 4 bytes/channel x 2
 # channels = 8 bytes/row, matching the 80 MB/s throughput figure the whole
 # exFAT chunking budget below is built from.
-CAPTURE_DTYPE = np.dtype([
-    ("ch0_i", "<i2"), ("ch0_q", "<i2"),
-    ("ch1_i", "<i2"), ("ch1_q", "<i2"),
-])
+# Defined in pcr_dsp so the loader and the writer cannot drift apart.
+CAPTURE_DTYPE = dsp.CAPTURE_DTYPE
 
 # exFAT's real limit is 4 GiB - 1 byte per file. We chunk well under that so
 # there's no risk of an off-by-one or a slightly-longer-than-planned capture
 # tipping a file over the line.
 EXFAT_SAFE_MAX_FILE_BYTES = 2 * (1024 ** 3)  # 2 GiB
 
+# -----------------------------------------------------------------------------
+# Known-good configuration, 2026-09-19 site. These are the CLI defaults so that
+# the common field case is "just run it" rather than "retype four numbers you
+# wrote on your hand". They are SITE-SPECIFIC: a different location needs a new
+# `sweep` to find its own illuminator, after which `--save-session` records the
+# new values and every later mode picks them up automatically.
+# -----------------------------------------------------------------------------
+DEFAULT_LO_HZ = 1827.959e6      # LTE B3 downlink block found by sweep at this site
+DEFAULT_GAIN0_DB = 40.5         # chan0 = surveillance: weak echoes, wants gain
+DEFAULT_GAIN1_DB = 18.0         # chan1 = reference: strong direct signal, clipped at 50
+
+# Two attempts at a 120 s continuous capture on 2026-09-19 died -- one with a
+# broken-pipe network error, one with a hard process kill -- while every
+# capture of 40 s or less completed. Longer runs are still allowed, but only
+# past an explicit acknowledgement, because losing a capture you cannot repeat
+# (an aircraft pass) costs far more than taking three shorter ones.
+RELIABLE_CAPTURE_SECONDS = 40.0
+
+SESSION_FILENAME = "session.json"
+
 
 class BringUpError(Exception):
     """Raised for any condition we want reported as a clean message, not a traceback."""
+
+
+# =============================================================================
+# Session state -- carry validated settings between modes
+# =============================================================================
+#
+# The 2026-09-19 run order was: sweep finds an LO, gains finds two gain values,
+# and then every subsequent command needs all three retyped correctly, in Hz,
+# from a note. That is three chances per command to mistype a number while
+# standing outside, and one of them (--lo in MHz instead of Hz) was common
+# enough to need its own error message.
+#
+# Instead: sweep and gains write what they found to captures/session.json, and
+# every mode loads it as the default. An explicit flag on the command line
+# still wins, so nothing here can silently override an intentional choice.
+# =============================================================================
+
+def session_path(outdir):
+    return os.path.join(outdir, SESSION_FILENAME)
+
+
+def load_session(outdir):
+    path = session_path(outdir)
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"  (ignoring unreadable {path}: {e})")
+        return {}
+
+
+def save_session(outdir, updates):
+    """Merge `updates` into the session file and report what changed."""
+    path = session_path(outdir)
+    session = load_session(outdir)
+    changed = {k: v for k, v in updates.items() if session.get(k) != v}
+    session.update(updates)
+    session["updated"] = datetime.datetime.now().isoformat()
+    os.makedirs(outdir, exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(session, f, indent=2)
+    if changed:
+        print(f"\nSaved to {path}:")
+        for k, v in changed.items():
+            print(f"    {k} = {v}")
+        print("  Later modes will use these automatically -- no need to retype them.")
+    return session
+
+
+def apply_session_defaults(args, keys=("lo", "gain0", "gain1", "sample_rate", "rf_bandwidth")):
+    """Fill any argument the user did not explicitly pass from the session file.
+
+    Relies on `explicitly_set`, stamped by main() from the raw argv, rather
+    than on comparing against the parser default -- otherwise passing a value
+    that happens to equal the default would be indistinguishable from not
+    passing it at all, and the session would silently win.
+    """
+    session = load_session(args.outdir)
+    if not session:
+        return {}
+    used = {}
+    for key in keys:
+        if not hasattr(args, key) or key in args.explicitly_set:
+            continue
+        if key in session:
+            setattr(args, key, session[key])
+            used[key] = session[key]
+    if used:
+        stamp = session.get("updated", "unknown time")
+        print(f"Using saved session values from {session_path(args.outdir)} ({stamp}):")
+        for k, v in used.items():
+            # Full precision, never %g: an LO shown as 1.82796e+09 has lost the
+            # Hz digits, and this line is meant to be copy-pasteable.
+            shown = int(v) if isinstance(v, float) and v.is_integer() else v
+            print(f"    --{k.replace('_', '-')} {shown}")
+        print("  (pass the flag explicitly to override any of these)")
+    return used
+
+
+def session_roles(args):
+    """ChannelRoles for this run: CLI flag, else session file, else confirmed wiring."""
+    if getattr(args, "ref_chan", None) is not None:
+        ref = int(args.ref_chan)
+        return dsp.ChannelRoles(ref_chan=ref, surv_chan=1 - ref,
+                                source="--ref-chan on the command line")
+    session = load_session(args.outdir)
+    if "channel_roles" in session:
+        return dsp.ChannelRoles.from_dict(session["channel_roles"])
+    return dsp.DEFAULT_ROLES
 
 
 def print_header(title):
@@ -163,6 +333,14 @@ def print_header(title):
     print("=" * len(title))
     print(title)
     print("=" * len(title))
+
+
+def _wrap(text, width=74):
+    """Wrap a paragraph for terminal output. Used for the verdict prose, which
+    is long on purpose -- these messages are read while standing in a field
+    deciding whether to keep debugging or start capturing."""
+    import textwrap
+    return textwrap.wrap(text, width=width)
 
 
 def is_power_of_two(n):
@@ -180,6 +358,7 @@ def open_sdr(uri, buffer_size):
     if not is_power_of_two(buffer_size):
         raise BringUpError(f"--buffer-size must be a power of two, got {buffer_size}")
 
+    require_hardware()
     print(f"Opening ad9361 context at {uri!r} ...")
     try:
         # NOTE: deliberately the ad9361 class, not the Pluto class -- Pluto
@@ -204,7 +383,7 @@ def open_sdr(uri, buffer_size):
     return sdr
 
 
-def configure_rx(sdr, sample_rate_hz, rf_bandwidth_hz, lo_hz, gain0_db, gain1_db):
+def configure_rx(sdr, sample_rate_hz, rf_bandwidth_hz, lo_hz, gain0_db, gain1_db, roles=None):
     """Apply the standard RX configuration and read every setting back.
 
     The AD9361 quantizes sample rate, LO frequency, and gain to whatever
@@ -308,8 +487,16 @@ def configure_rx(sdr, sample_rate_hz, rf_bandwidth_hz, lo_hz, gain0_db, gain1_db
     sdr.rx_hardwaregain_chan1 = float(gain1_db)
     actual_g0 = sdr.rx_hardwaregain_chan0
     actual_g1 = sdr.rx_hardwaregain_chan1
-    print(f"  rx_hardwaregain   chan0 requested {gain0_db:6.2f} dB -> actual {actual_g0:6.2f} dB  (reference)")
-    print(f"                    chan1 requested {gain1_db:6.2f} dB -> actual {actual_g1:6.2f} dB  (surveillance)")
+    # Roles are printed from the ChannelRoles object, never hard-coded. The old
+    # hard-coded labels said chan0 = "reference"; the antenna-disconnect test
+    # says chan0 = RX1 = surveillance, and every gain and Doppler-sign
+    # conclusion downstream depends on getting this the right way round.
+    roles = roles or dsp.DEFAULT_ROLES
+    print(f"  rx_hardwaregain   chan0 requested {gain0_db:6.2f} dB -> actual {actual_g0:6.2f} dB  "
+          f"({roles.label(0)})")
+    print(f"                    chan1 requested {gain1_db:6.2f} dB -> actual {actual_g1:6.2f} dB  "
+          f"({roles.label(1)})")
+    print(f"  channel roles     {roles.describe()}")
 
     return {
         "sample_rate_hz": actual_fs,
@@ -319,6 +506,7 @@ def configure_rx(sdr, sample_rate_hz, rf_bandwidth_hz, lo_hz, gain0_db, gain1_db
         "gain_control_mode_chan1": mode1,
         "rx_hardwaregain_chan0_db": actual_g0,
         "rx_hardwaregain_chan1_db": actual_g1,
+        "channel_roles": roles.to_dict(),
     }
 
 
@@ -420,94 +608,122 @@ def make_run_dir(base, mode, timestamped=True):
 
 
 # =============================================================================
-# Mode 1: sweep
+# Band sweep -- shared by the CLI, the GUI panel, and the calibration wizard
 # =============================================================================
 
-def cmd_sweep(args):
-    print_header("SWEEP -- band survey, find LTE B3 downlink carriers")
-    outdir = make_run_dir(args.outdir, "sweep")
-    sdr = open_sdr(args.uri, args.buffer_size)
-    cfg = configure_rx(sdr, args.sample_rate, args.rf_bandwidth, args.lo_start, args.gain0, args.gain1)
-    fs = cfg["sample_rate_hz"]
+def classify_carrier_width(w_hz):
+    for bw in (5e6, 10e6, 15e6, 20e6):
+        if abs(w_hz - bw) / bw < 0.35:
+            return f"~{bw/1e6:.0f} MHz LTE-like"
+    return "unclassified"
 
-    steps = np.arange(args.lo_start, args.lo_stop + 1, args.step)
-    nperseg = min(1024, args.n_samples)
 
+def sweep_band(sdr, fs, lo_start, lo_stop, step, n_samples, threshold_db=6.0,
+               min_width_mhz=2.0, channel=0, progress=None, should_stop=None):
+    """Step the LO across a band, stitch a composite PSD, return carrier candidates.
+
+    Returns (freqs, powers_dbfs, candidates, noise_floor_dbfs) where candidates
+    is a strongest-first list of (center_hz, width_hz, peak_dbfs).
+
+    `progress(i, n, lo_hz, peak_db, median_db)` is called after each LO step so
+    a caller with a UI can show it happening; `should_stop()` lets one abort
+    partway. Both optional -- the CLI passes neither.
+
+    Factored out because three callers needed it (CLI `sweep`, the GUI's Sweep
+    panel, and the calibration wizard) and two copies had already drifted.
+    """
+    steps = np.arange(lo_start, lo_stop + 1, step)
+    nperseg = min(1024, n_samples)
     composite_freqs, composite_db = [], []
-    print(f"\nStepping LO {args.lo_start/1e6:.1f} - {args.lo_stop/1e6:.1f} MHz "
-          f"in {args.step/1e6:.1f} MHz steps, chan{args.channel}:")
 
-    for lo in steps:
+    for i, lo in enumerate(steps):
+        if should_stop is not None and should_stop():
+            break
         sdr.rx_lo = int(lo)
         actual_lo = sdr.rx_lo
         time.sleep(0.05)  # let the synth / analog filters settle after retune
         _ = sdr.rx()      # discard one buffer captured mid-settle
-        ch0, ch1 = capture_samples(sdr, args.n_samples)
-        chan = ch0 if args.channel == 0 else ch1
+        ch0, ch1 = capture_samples(sdr, n_samples)
+        chan = ch0 if channel == 0 else ch1
 
         # Welch PSD of complex baseband -> two-sided spectrum, shifted so DC
         # sits in the middle and frequency runs low-to-high like a real RF plot.
-        f, pxx = signal.welch(chan, fs=fs, nperseg=nperseg, return_onesided=False, scaling="spectrum")
+        f, pxx = signal.welch(chan, fs=fs, nperseg=nperseg, return_onesided=False,
+                              scaling="spectrum")
         f = np.fft.fftshift(f)
         pxx = np.fft.fftshift(pxx)
         pxx_dbfs = 10 * np.log10(pxx / (FULL_SCALE ** 2) + 1e-20)
         rf_freqs = actual_lo + f
 
-        # Keep only the central slice (+/- half a step) of each step's PSD
-        # when stitching the full-band plot, since the edges of the receiver
-        # passband roll off and would otherwise show fake dips/steps at the
-        # seams between adjacent LO positions.
-        half_step = args.step / 2
-        mask = np.abs(rf_freqs - actual_lo) <= half_step
+        # Keep only the central slice (+/- half a step) of each step's PSD when
+        # stitching, since the edges of the receiver passband roll off and would
+        # otherwise show fake dips at the seams between adjacent LO positions.
+        mask = np.abs(rf_freqs - actual_lo) <= step / 2
         composite_freqs.append(rf_freqs[mask])
         composite_db.append(pxx_dbfs[mask])
+        if progress is not None:
+            progress(i + 1, len(steps), actual_lo, float(pxx_dbfs.max()),
+                     float(np.median(pxx_dbfs)))
 
-        print(f"  LO {actual_lo/1e6:8.3f} MHz : peak {pxx_dbfs.max():6.1f} dBFS, "
-              f"median {np.median(pxx_dbfs):6.1f} dBFS")
+    if not composite_freqs:
+        return np.array([]), np.array([]), [], 0.0
 
     freqs = np.concatenate(composite_freqs)
     powers = np.concatenate(composite_db)
     order = np.argsort(freqs)
     freqs, powers = freqs[order], powers[order]
 
-    # Candidate-carrier detection: contiguous runs of bins sitting
-    # threshold_db above the band's median (our noise-floor estimate).
+    # Candidate detection: contiguous runs of bins sitting threshold_db above
+    # the band's median (our noise-floor estimate).
     noise_floor = float(np.median(powers))
-    thresh = noise_floor + args.threshold_db
-    above = powers > thresh
-    idx = np.where(above)[0]
-    if len(idx):
-        splits = np.where(np.diff(idx) > 1)[0] + 1
-        runs = np.split(idx, splits)
-    else:
-        runs = []
+    idx = np.where(powers > noise_floor + threshold_db)[0]
+    runs = np.split(idx, np.where(np.diff(idx) > 1)[0] + 1) if len(idx) else []
 
-    def classify_width(w_hz):
-        for bw in (5e6, 10e6, 15e6, 20e6):
-            if abs(w_hz - bw) / bw < 0.35:
-                return f"~{bw/1e6:.0f} MHz LTE-like"
-        return "unclassified"
-
-    # A handful of noise bins randomly poking above threshold produces lots of
-    # sub-MHz "runs" that aren't real carriers -- the narrowest real LTE
-    # channel is 1.4/3/5 MHz wide, so anything under --min-width-mhz is
-    # almost certainly noise excursion, not signal, and just clutters the
-    # table without being wrong per se.
+    # A handful of noise bins poking above threshold produces sub-MHz "runs"
+    # that aren't carriers -- the narrowest real LTE channel is 1.4 MHz.
     candidates = []
     for run in runs:
-        start, end = run[0], run[-1]
-        width_hz = freqs[end] - freqs[start]
-        if width_hz < args.min_width_mhz * 1e6:
+        width_hz = freqs[run[-1]] - freqs[run[0]]
+        if width_hz < min_width_mhz * 1e6:
             continue
-        center = 0.5 * (freqs[start] + freqs[end])
-        peak_db = float(powers[run].max())
-        candidates.append((float(center), float(width_hz), peak_db))
-    candidates.sort(key=lambda c: -c[2])  # strongest first
+        candidates.append((float(0.5 * (freqs[run[0]] + freqs[run[-1]])),
+                           float(width_hz), float(powers[run].max())))
+    candidates.sort(key=lambda c: -c[2])
+    return freqs, powers, candidates, noise_floor
+
+
+# =============================================================================
+# Mode 1: sweep
+# =============================================================================
+
+def cmd_sweep(args):
+    print_header("SWEEP -- band survey, find LTE B3 downlink carriers")
+    apply_session_defaults(args, keys=("gain0", "gain1", "sample_rate", "rf_bandwidth"))
+    roles = session_roles(args)
+    outdir = make_run_dir(args.outdir, "sweep")
+    sdr = open_sdr(args.uri, args.buffer_size)
+    cfg = configure_rx(sdr, args.sample_rate, args.rf_bandwidth, args.lo_start,
+                       args.gain0, args.gain1, roles=roles)
+    fs = cfg["sample_rate_hz"]
+
+    print(f"\nStepping LO {args.lo_start/1e6:.1f} - {args.lo_stop/1e6:.1f} MHz "
+          f"in {args.step/1e6:.1f} MHz steps, chan{args.channel}:")
+
+    def _progress(_i, _n, lo_hz, peak_db, median_db):
+        print(f"  LO {lo_hz/1e6:8.3f} MHz : peak {peak_db:6.1f} dBFS, "
+              f"median {median_db:6.1f} dBFS")
+
+    freqs, powers, candidates, noise_floor = sweep_band(
+        sdr, fs, args.lo_start, args.lo_stop, args.step, args.n_samples,
+        threshold_db=args.threshold_db, min_width_mhz=args.min_width_mhz,
+        channel=args.channel, progress=_progress,
+    )
+    thresh = noise_floor + args.threshold_db
 
     print()
     print(f"{'Center (MHz)':>14} {'Width (MHz)':>12} {'Power (dBFS)':>13}  Classification")
     for c, w, p in candidates:
-        print(f"{c/1e6:14.3f} {w/1e6:12.3f} {p:13.1f}  {classify_width(w)}")
+        print(f"{c/1e6:14.3f} {w/1e6:12.3f} {p:13.1f}  {classify_carrier_width(w)}")
 
     print()
     if candidates:
@@ -517,8 +733,11 @@ def cmd_sweep(args):
         print("Plain language: this is most likely the strongest LTE B3 downlink carrier "
               "visible right now. Antennas are indoors and unaimed, so 'weak but clearly "
               "above the noise floor' is a normal, GOOD result at this stage -- you're "
-              "confirming the receive chain works end-to-end, not doing link-budget analysis. "
-              "Use this center frequency as your --lo for the gains/mapping/coherence modes.")
+              "confirming the receive chain works end-to-end, not doing link-budget analysis.")
+        # Saved rather than printed-and-retyped: this value is in Hz, the table
+        # above is in MHz, and copying between the two is the exact slip that
+        # needed its own error message in configure_rx.
+        save_session(args.outdir, {"lo": float(best[0]), "channel_roles": roles.to_dict()})
     else:
         print("No candidates found above threshold. With indoor/unaimed antennas this alone "
               "isn't alarming, but if the WHOLE band looks like flat noise with zero structure, "
@@ -560,9 +779,12 @@ def cmd_sweep(args):
 
 def cmd_gains(args):
     print_header("GAINS -- ADC headroom / clipping check")
+    apply_session_defaults(args)
+    roles = session_roles(args)
     outdir = make_run_dir(args.outdir, "gains")
     sdr = open_sdr(args.uri, args.buffer_size)
-    cfg = configure_rx(sdr, args.sample_rate, args.rf_bandwidth, args.lo, args.gain0, args.gain1)
+    cfg = configure_rx(sdr, args.sample_rate, args.rf_bandwidth, args.lo,
+                       args.gain0, args.gain1, roles=roles)
 
     ch0, ch1 = capture_samples(sdr, args.buffer_size)
 
@@ -593,8 +815,36 @@ def cmd_gains(args):
             "recommended_gain_db": rec_gain_db,
         }
 
-    r0 = stats(ch0, "chan0 (reference)", cfg["rx_hardwaregain_chan0_db"])
-    r1 = stats(ch1, "chan1 (surveillance)", cfg["rx_hardwaregain_chan1_db"])
+    name0 = f"chan0 ({roles.label(0)})"
+    name1 = f"chan1 ({roles.label(1)})"
+    r0 = stats(ch0, name0, cfg["rx_hardwaregain_chan0_db"])
+    r1 = stats(ch1, name1, cfg["rx_hardwaregain_chan1_db"])
+
+    # Clipping is not a "tune it later" problem: it is a hard nonlinearity that
+    # injects spurious correlation BETWEEN the channels, which is precisely the
+    # quantity the coherence gate and the whole radar chain measure. On
+    # 2026-09-19 the reference channel clipped 15.7% of samples at the default
+    # 50 dB before anyone looked at the histogram.
+    for nm, r in ((name0, r0), (name1, r1)):
+        if r["clip_pct"] > 0:
+            print(f"\n  *** {nm} IS CLIPPING ({r['clip_pct']:.2f}% of samples) -- fix this before "
+                  f"anything else. Re-run with that channel at {r['recommended_gain_db']:.1f} dB. "
+                  "Clipping fabricates correlation between the channels, so every number the "
+                  "coherence gate reports downstream of it is meaningless.")
+
+    rec = {"gain0": round(float(r0["recommended_gain_db"]), 1),
+           "gain1": round(float(r1["recommended_gain_db"]), 1)}
+    in_window = all(-6.5 <= r["peak_dbfs"] <= -2.5 and r["clip_pct"] == 0 for r in (r0, r1))
+    if in_window:
+        print("\n  Both channels are in the target window with no clipping.")
+        save_session(args.outdir, {"gain0": float(args.gain0), "gain1": float(args.gain1),
+                                   "lo": float(cfg["lo_hz"]),
+                                   "channel_roles": roles.to_dict()})
+    else:
+        print("\n  Not yet in the target window. Re-run with:")
+        print(f"    python3 bring_up.py gains --gain0 {rec['gain0']} --gain1 {rec['gain1']}")
+        print("  (repeat until both channels read -6..-3 dBFS with 0% clipping; the settings "
+              "are saved to the session file automatically once they are.)")
 
     print()
     print("Plain language: full scale on this 12-bit ADC is +/-2047 counts. Target peaks "
@@ -606,7 +856,7 @@ def cmd_gains(args):
           "anything else.")
 
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.5), sharey=True)
-    for ax, chan, name in zip(axes, (ch0, ch1), ("chan0 (reference)", "chan1 (surveillance)")):
+    for ax, chan, name in zip(axes, (ch0, ch1), (name0, name1)):
         ax.hist(chan.real, bins=100, alpha=0.6, label="I")
         ax.hist(chan.imag, bins=100, alpha=0.6, label="Q")
         ax.axvline(FULL_SCALE, color="red", ls="--", lw=0.8)
@@ -623,7 +873,8 @@ def cmd_gains(args):
 
     results_path = os.path.join(outdir, "gains_results.json")
     with open(results_path, "w") as f:
-        json.dump({"config": cfg, "chan0": r0, "chan1": r1}, f, indent=2)
+        json.dump({"config": cfg, "channel_roles": roles.to_dict(),
+                   "chan0": r0, "chan1": r1, "recommended": rec}, f, indent=2)
     print(f"Saved results: {results_path}")
 
 
@@ -633,10 +884,13 @@ def cmd_gains(args):
 
 def cmd_mapping(args):
     print_header("MAPPING -- identify which logical channel is which SMA port")
+    apply_session_defaults(args)
+    roles = session_roles(args)
     # Not timestamped: runs accumulate in one directory so they can be diffed.
     outdir = make_run_dir(args.outdir, "mapping", timestamped=False)
     sdr = open_sdr(args.uri, args.buffer_size)
-    cfg = configure_rx(sdr, args.sample_rate, args.rf_bandwidth, args.lo, args.gain0, args.gain1)
+    cfg = configure_rx(sdr, args.sample_rate, args.rf_bandwidth, args.lo,
+                       args.gain0, args.gain1, roles=roles)
 
     ch0, ch1 = capture_samples(sdr, args.buffer_size)
     rms0 = float(np.sqrt(np.mean(ch0.real ** 2 + ch0.imag ** 2)))
@@ -656,6 +910,7 @@ def cmd_mapping(args):
         "label": label,
         "timestamp": datetime.datetime.now().isoformat(),
         "config": cfg,
+        "disconnected": args.disconnected,
         "chan0_rms_counts": rms0, "chan0_rms_dbfs": rms0_dbfs,
         "chan1_rms_counts": rms1, "chan1_rms_dbfs": rms1_dbfs,
     }
@@ -675,6 +930,7 @@ def cmd_mapping(args):
         print("\nComparison against previous runs in this directory:")
         print(f"  {'label':<28}{'chan0 dBFS':>12}{'chan1 dBFS':>12}")
         print(f"  {label:<28}{rms0_dbfs:12.1f}{rms1_dbfs:12.1f}   <- this run")
+        best_prev, best_drop = None, 0.0
         for pf in prev_files:
             with open(os.path.join(outdir, pf)) as f:
                 prev = json.load(f)
@@ -682,14 +938,62 @@ def cmd_mapping(args):
             d1 = rms1_dbfs - prev["chan1_rms_dbfs"]
             print(f"  {prev['label']:<28}{prev['chan0_rms_dbfs']:12.1f}{prev['chan1_rms_dbfs']:12.1f}"
                   f"   (delta this-run: chan0 {d0:+.1f} dB, chan1 {d1:+.1f} dB)")
-        print("\nPlain language: physically disconnect ONE antenna and rerun this mode with a "
-              "new --label. Whichever logical channel's power drops sharply between the two "
-              "runs is the one wired to the antenna you just pulled -- that's how you learn "
-              "which SMA port is chan0 (RX1) and which is chan1 (RX2) in software.")
+            if not prev.get("disconnected") and max(-d0, -d1) > best_drop:
+                best_prev, best_drop = prev, max(-d0, -d1)
+
+        # -----------------------------------------------------------------
+        # Draw the conclusion here rather than leaving it to be eyeballed and
+        # remembered. This inference -- "whichever channel dropped is the one
+        # I just unplugged" -- is the step that went wrong on this rig: the
+        # tool's labels said chan0 was the reference, the disconnect test said
+        # otherwise, and the mismatch survived into the field because nothing
+        # ever wrote the answer down. Now it writes it to the session file,
+        # every later mode reads it from there, and every capture sidecar
+        # records which way round it was.
+        # -----------------------------------------------------------------
+        if args.disconnected and best_prev is not None:
+            d0 = rms0_dbfs - best_prev["chan0_rms_dbfs"]
+            d1 = rms1_dbfs - best_prev["chan1_rms_dbfs"]
+            dropped = 0 if d0 < d1 else 1
+            margin = abs(d0 - d1)
+            print(f"\n  You told me the {args.disconnected.upper()} antenna is disconnected "
+                  f"for this run.")
+            print(f"  chan{dropped} dropped the most ({min(d0, d1):+.1f} dB vs "
+                  f"{max(d0, d1):+.1f} dB on chan{1 - dropped}).")
+            if margin < 6.0:
+                print(f"\n  INCONCLUSIVE: the two channels moved within {margin:.1f} dB of each "
+                      "other, which is not a clean disconnect signature (a real one dropped "
+                      "35 dB on 2026-09-19). Check the antenna is actually unplugged and that "
+                      "the baseline run used the same gains, then re-run. NOT saving a mapping "
+                      "from this.")
+            else:
+                if args.disconnected == "reference":
+                    concluded = dsp.ChannelRoles(
+                        ref_chan=dropped, surv_chan=1 - dropped,
+                        source=f"antenna-disconnect test, {datetime.date.today().isoformat()}")
+                else:
+                    concluded = dsp.ChannelRoles(
+                        ref_chan=1 - dropped, surv_chan=dropped,
+                        source=f"antenna-disconnect test, {datetime.date.today().isoformat()}")
+                print(f"\n  CONCLUSION: {concluded.describe()}")
+                if (concluded.ref_chan, concluded.surv_chan) != (roles.ref_chan, roles.surv_chan):
+                    print(f"  *** This DIFFERS from what was configured for this run "
+                          f"({roles.describe()}). The measurement wins -- it is the physical "
+                          "wiring. Saving the measured mapping; re-run coherence before "
+                          "capturing anything.")
+                save_session(args.outdir, {"channel_roles": concluded.to_dict()})
+        else:
+            print("\nPlain language: physically disconnect ONE antenna and rerun this mode with "
+                  "a new --label AND --disconnected reference|surveillance. Whichever logical "
+                  "channel's power drops sharply is the one wired to the antenna you just "
+                  "pulled -- and with --disconnected set, this tool works out the mapping for "
+                  "you and saves it, instead of leaving you to remember it correctly.")
     else:
         print("\nNo previous runs found in this directory yet. Now physically disconnect one "
-              "antenna, rerun this mode with a different --label, and the comparison above "
-              "will show up next time.")
+              "antenna and rerun as:")
+        print("    python3 bring_up.py mapping --label ref-disconnected "
+              "--disconnected reference")
+        print("  and the comparison -- and the concluded channel mapping -- will appear.")
 
 
 # =============================================================================
@@ -698,9 +1002,12 @@ def cmd_mapping(args):
 
 def cmd_coherence(args):
     print_header("COHERENCE -- go/no-go gate for passive radar")
+    apply_session_defaults(args)
+    roles = session_roles(args)
     outdir = make_run_dir(args.outdir, "coherence")
     sdr = open_sdr(args.uri, args.buffer_size)
-    cfg = configure_rx(sdr, args.sample_rate, args.rf_bandwidth, args.lo, args.gain0, args.gain1)
+    cfg = configure_rx(sdr, args.sample_rate, args.rf_bandwidth, args.lo,
+                       args.gain0, args.gain1, roles=roles)
     fs = cfg["sample_rate_hz"]
 
     n_samples = int(round(args.duration * fs))
@@ -727,6 +1034,9 @@ def cmd_coherence(args):
         "rx_hardwaregain_chan0_db": cfg["rx_hardwaregain_chan0_db"],
         "rx_hardwaregain_chan1_db": cfg["rx_hardwaregain_chan1_db"],
         "duration_s": args.duration,
+        # Recorded so a capture can never again be ambiguous about which
+        # stream was the reference and which the surveillance channel.
+        "channel_roles": roles.to_dict(),
     }
     files, sidecar_path = write_chunked_capture(
         outdir, ch0, ch1, sidecar_meta, max_file_bytes=args.max_file_bytes,
@@ -754,6 +1064,33 @@ def cmd_coherence(args):
     peak_mag = float(xc_norm[peak_idx])
     print(f"\n(a) Cross-correlation (first {n_xc:,} samples):")
     print(f"    peak lag = {peak_lag} samples, peak |corr| = {peak_mag:.4f}  (1.0 = perfectly correlated)")
+
+    # -------------------------------------------------------------------
+    # (a2) The OTHER go/no-go gate -- field report section 4 recommendation 2.
+    #
+    # The phase check below answers "is the receiver coherent?", and on
+    # 2026-09-19 it answered PASS while moving-target detection still failed
+    # completely. It is a necessary condition, not a sufficient one: it only
+    # says the two RX chains share a clock, which they always will on one
+    # AD9361. What actually governs whether clutter cancellation can work is
+    # how much of the surveillance channel's signal is explainable from the
+    # reference channel -- their raw correlation at the direct-path lag.
+    #
+    # Measured at a physically bounded lag, because a wide search locks onto
+    # the illuminator's own self-ambiguity ridge instead (on the 2026-09-19
+    # aircraft capture that reads 0.37 rather than the true 0.24).
+    # -------------------------------------------------------------------
+    ref, surv = roles.split(ch0, ch1)
+    coh = dsp.coherence(ref, surv, fs=fs)
+    go, headline, detail = dsp.coherence_verdict(coh.value)
+    print(f"\n(a2) Inter-channel coherence at the direct-path lag "
+          f"({roles.describe()}):")
+    print(f"    {coh.describe()}")
+    print(f"    expected clutter cancellation: ~{dsp.expected_cancellation_db(coh.value):.1f} dB "
+          f"(2026-09-19 measured relation)")
+    print(f"    COHERENCE VERDICT: {headline}")
+    for line in _wrap(detail, 74):
+        print(f"      {line}")
 
     # -------------------------------------------------------------------
     # (b) Block phase vs. time: coherently average ch0*conj(ch1) within
@@ -823,7 +1160,20 @@ def cmd_coherence(args):
 
     print()
     print("=" * 70)
-    if verdict:
+    if verdict and not go:
+        # This exact combination is what 2026-09-19 looked like all afternoon,
+        # and reading it as a clean PASS is what made the moving-target trials
+        # look worth running. Say so explicitly rather than printing PASS and
+        # leaving the coherence number to be noticed further up the scrollback.
+        print("VERDICT: HARDWARE PASS, but NO-GO for a moving-target search.")
+        print(f"  The receiver is genuinely coherent (drift {drift_deg_s:+.4f} deg/s, residual "
+              f"{residual_std_deg:.2f} deg) -- that part is fine and is not the problem.")
+        print(f"  But inter-channel coherence is {coh.value:.3f}, below the "
+              f"{dsp.COHERENCE_GO_NOGO:.2f} line, so clutter cancellation has nothing to work")
+        print("  with. A stationary-target test at short range will still work; a walking")
+        print("  pedestrian or an aircraft will not. Re-aim the reference antenna first --")
+        print("  `python3 bring_up.py monitor` shows this number live while you do it.")
+    elif verdict:
         print("VERDICT: PASS -- channels are phase-coherent.")
         print(f"  Phase between ch0 and ch1 sits at a constant {mean_offset_deg:+.2f} deg offset "
               f"with only {residual_std_deg:.2f} deg of scatter and negligible drift "
@@ -873,6 +1223,14 @@ def cmd_coherence(args):
     with open(results_path, "w") as f:
         json.dump({
             "config": cfg,
+            "channel_roles": roles.to_dict(),
+            "inter_channel_coherence": coh.value,
+            "inter_channel_coherence_lag": coh.lag,
+            "coherence_self_structure_ridge": coh.outside_value,
+            "coherence_self_structure_lag": coh.outside_lag,
+            "coherence_verdict": headline,
+            "coherence_go": bool(go),
+            "expected_cancellation_db": dsp.expected_cancellation_db(coh.value),
             "xcorr_peak_lag_samples": peak_lag,
             "xcorr_peak_magnitude": peak_mag,
             "block_size": block,
@@ -886,6 +1244,603 @@ def cmd_coherence(args):
             "verdict": "PASS" if verdict else "FAIL",
         }, f, indent=2)
     print(f"Saved results: {results_path}")
+
+
+# =============================================================================
+# Mode 5: doctor -- preflight, before you leave the house
+# =============================================================================
+
+def cmd_doctor(args):
+    """Check everything that has ever gone wrong at the start of a session.
+
+    Deliberately runs the cheap, boring checks in the order they actually
+    fail, and keeps going after a failure so you get the whole picture in one
+    pass rather than fixing one thing at a time. Meant to be run the night
+    before from the bench, and again on arrival.
+    """
+    print_header("DOCTOR -- preflight checks")
+    checks = []
+
+    def check(name, fn, fatal=False):
+        try:
+            ok, detail = fn()
+        except Exception as e:  # noqa: BLE001 -- a failing check must not stop the rest
+            ok, detail = False, f"{type(e).__name__}: {e}"
+        checks.append((name, ok, detail, fatal))
+        print(f"  [{'OK  ' if ok else 'FAIL'}] {name:<34} {detail}")
+        return ok
+
+    def _python():
+        return True, f"{sys.version.split()[0]} at {sys.executable}"
+
+    def _numpy():
+        import scipy
+        return True, f"numpy {np.__version__}, scipy {scipy.__version__}"
+
+    def _dsp_tests():
+        dsp.run_self_tests(verbose=False)
+        return True, "all DSP self-tests pass"
+
+    def _adi():
+        ok, err = try_import_hardware()
+        if not ok:
+            return False, (f"{type(err).__name__} -- not importable in THIS Python; use the "
+                           "conda interpreter (README step 3)")
+        return True, "pyadi-iio imports"
+
+    def _dylib():
+        if sys.platform != "darwin":
+            return True, "not macOS, not applicable"
+        found = [d for d in ("/opt/homebrew/lib", "/usr/local/lib")
+                 if os.path.exists(os.path.join(d, "libiio.dylib"))]
+        return bool(found), (f"libiio.dylib in {found[0]}" if found
+                             else "libiio.dylib not found in /opt/homebrew/lib or /usr/local/lib")
+
+    def _ping():
+        host = args.uri.split("ip:")[-1] if "ip:" in args.uri else args.uri
+        import subprocess
+        r = subprocess.run(["ping", "-c", "2", "-W", "2000", host],
+                           capture_output=True, text=True, timeout=15)
+        return r.returncode == 0, (f"{host} responds" if r.returncode == 0
+                                   else f"{host} unreachable -- check cable, power, and that "
+                                        "the board finished booting (~30 s)")
+
+    def _context():
+        sdr = open_sdr(args.uri, args.buffer_size)
+        del sdr
+        return True, "IIO context opens, both RX channels enabled"
+
+    def _disk():
+        usage = shutil.disk_usage(args.outdir if os.path.isdir(args.outdir) else ".")
+        free_gb = usage.free / 1e9
+        minutes = free_gb * 1e9 / (80e6 * 60)
+        ok = free_gb > 5
+        return ok, (f"{free_gb:.1f} GB free (~{minutes:.0f} min of capture at 80 MB/s)"
+                    + ("" if ok else " -- clear old captures"))
+
+    def _session():
+        s = load_session(args.outdir)
+        if not s:
+            return True, "no saved session yet (run sweep + gains to create one)"
+        bits = [f"{k}={s[k]:g}" for k in ("lo", "gain0", "gain1") if k in s]
+        roles = dsp.ChannelRoles.from_dict(s.get("channel_roles"))
+        return True, f"{', '.join(bits)}; {roles.describe()}"
+
+    print("\nHost environment (no radio needed):")
+    check("python interpreter", _python)
+    check("numpy / scipy", _numpy)
+    check("DSP chain self-tests", _dsp_tests)
+    check("saved session", _session)
+    check("capture disk space", _disk)
+
+    print("\nRadio (needs the board powered and cabled):")
+    dylib_ok = check("libiio dylib present", _dylib)
+    adi_ok = check("pyadi-iio import", _adi)
+    ping_ok = check("board responds to ping", _ping)
+    if adi_ok and ping_ok:
+        check("IIO context opens", _context)
+    else:
+        print("  [skip] IIO context opens                 "
+              "(needs pyadi-iio and a reachable board)")
+
+    failed = [name for name, ok, _d, _f in checks if not ok]
+    print()
+    print("=" * 70)
+    if not failed:
+        print("ALL CHECKS PASS -- you are clear to run:  sweep -> gains -> mapping -> coherence")
+    else:
+        print(f"{len(failed)} CHECK(S) FAILED: {', '.join(failed)}")
+        if not dylib_ok or not adi_ok:
+            print("\n  For the driver problems, README section 3 has the full fix. Short version:")
+            print("    export DYLD_LIBRARY_PATH=/opt/homebrew/lib")
+            print("    /opt/homebrew/Caskroom/miniforge/base/bin/python3 bring_up.py doctor")
+        if not ping_ok:
+            print("\n  For the network problem, README section 2. Short version:")
+            print('    networksetup -setmanual "AX88179B" 192.168.3.10 255.255.255.0')
+            print("    ping -c 3 192.168.3.1")
+        print("\n  Offline modes (analyze, selftest) work regardless of the radio checks.")
+    print("=" * 70)
+    if failed:
+        sys.exit(1)
+
+
+# =============================================================================
+# Mode 6: monitor -- live coherence readout while you aim the antenna
+# =============================================================================
+
+def cmd_monitor(args):
+    """Field report section 4 recommendation 2, made into a tool.
+
+    The single highest-leverage fix identified on 2026-09-19 is a more
+    directive reference antenna, because cancellation performance tracked raw
+    inter-channel coherence directly. Aiming an antenna against a number you
+    can only see by running a full capture-and-analyse cycle is hopeless; this
+    prints that number a few times a second, with a bar, so you can point the
+    antenna and watch it respond.
+
+    Cheap frames on purpose -- this is a live instrument, not a measurement.
+    """
+    print_header("MONITOR -- live inter-channel coherence")
+    apply_session_defaults(args)
+    roles = session_roles(args)
+    sdr = open_sdr(args.uri, args.buffer_size)
+    cfg = configure_rx(sdr, args.sample_rate, args.rf_bandwidth, args.lo,
+                       args.gain0, args.gain1, roles=roles)
+    fs = cfg["sample_rate_hz"]
+    n = int(args.frame_samples)
+
+    print(f"\n{roles.describe()}")
+    print(f"Frame: {n:,} samples ({n / fs * 1e3:.1f} ms).  Ctrl-C to stop.\n")
+    print(f"  {'coherence':>10}  {'lag':>4}  {'cancel':>8}  verdict")
+    print(f"  {'-' * 10}  {'-' * 4}  {'-' * 8}  {'-' * 40}")
+
+    history = []
+    best = 0.0
+    try:
+        while True:
+            ch0, ch1 = capture_samples(sdr, n)
+            ref, surv = roles.split(ch0, ch1)
+            coh = dsp.coherence(ref, surv, fs=fs)
+            go, headline, _detail = dsp.coherence_verdict(coh.value)
+            history.append(coh.value)
+            best = max(best, coh.value)
+
+            bar_len = int(round(coh.value * 40))
+            bar = "#" * bar_len + "." * (40 - bar_len)
+            gate = int(round(dsp.COHERENCE_GO_NOGO * 40))
+            bar = bar[:gate] + "|" + bar[gate + 1:]      # go/no-go line marked in the bar
+            print(f"  {coh.value:10.3f}  {coh.lag:+4d}  "
+                  f"{dsp.expected_cancellation_db(coh.value):7.1f}dB  "
+                  f"{headline:<9} {bar}")
+            if coh.inflated_by_self_structure:
+                print(f"    note: stronger ridge {coh.outside_value:.3f} at lag "
+                      f"{coh.outside_lag:+d} -- illuminator self-structure, not coherence")
+            if args.interval > 0:
+                time.sleep(args.interval)
+    except KeyboardInterrupt:
+        print("\n\nStopped.")
+
+    if history:
+        arr = np.array(history)
+        print(f"  {len(arr)} frames: median {np.median(arr):.3f}, best {best:.3f}, "
+              f"worst {arr.min():.3f}")
+        go, headline, detail = dsp.coherence_verdict(float(np.median(arr)))
+        print(f"  Median verdict: {headline}")
+        for line in _wrap(detail, 74):
+            print(f"    {line}")
+        if best > np.median(arr) + 0.08:
+            print(f"\n  Coherence varied by {best - arr.min():.2f} across the session -- the "
+                  "pointing that produced the best number is worth going back to.")
+
+
+# =============================================================================
+# Mode 7: capture -- radar data, streamed to disk
+# =============================================================================
+
+def stream_capture(sdr, outdir, n_samples, fs, sidecar_meta, max_file_bytes,
+                   progress_every=2.0):
+    """Capture straight to disk, one buffer at a time, never holding it all in RAM.
+
+    The old path accumulated every sample as complex128 in a list, concatenated
+    it, converted it, and only then wrote it out -- roughly 40 bytes per sample
+    of peak memory, so a 40 s capture at 10 MSPS needed ~2 GB of RAM and a 120 s
+    one needed ~6 GB. Both 120 s attempts on 2026-09-19 died (a broken pipe and
+    a hard process kill).
+
+    Writing incrementally through a memory-mapped .npy holds peak memory at one
+    rx buffer regardless of capture length, and the file stays a plain .npy that
+    np.load reads normally. It also means a capture interrupted at 38 s leaves
+    38 s of valid data on disk instead of nothing.
+    """
+    os.makedirs(outdir, exist_ok=True)
+    check_free_space(outdir, n_samples * CAPTURE_DTYPE.itemsize)
+
+    rows_per_file = int(max_file_bytes // CAPTURE_DTYPE.itemsize)
+    files = []
+    written = 0
+    t0 = time.time()
+    t_report = t0
+    interrupted = False
+
+    try:
+        while written < n_samples:
+            this_file = min(rows_per_file, n_samples - written)
+            fname = f"capture_{len(files):04d}.npy"
+            fpath = os.path.join(outdir, fname)
+            arr = np.lib.format.open_memmap(fpath, mode="w+",
+                                            dtype=CAPTURE_DTYPE, shape=(this_file,))
+            filled = 0
+            try:
+                while filled < this_file:
+                    d = sdr.rx()
+                    got = min(len(d[0]), this_file - filled)
+                    c0 = np.asarray(d[0][:got])
+                    c1 = np.asarray(d[1][:got])
+                    sl = arr[filled:filled + got]
+                    sl["ch0_i"] = np.round(c0.real).astype(np.int16)
+                    sl["ch0_q"] = np.round(c0.imag).astype(np.int16)
+                    sl["ch1_i"] = np.round(c1.real).astype(np.int16)
+                    sl["ch1_q"] = np.round(c1.imag).astype(np.int16)
+                    filled += got
+                    now = time.time()
+                    if now - t_report >= progress_every:
+                        done = written + filled
+                        print(f"    {done / fs:6.1f} s / {n_samples / fs:.1f} s "
+                              f"({100 * done / n_samples:5.1f}%), "
+                              f"{done / (now - t0) / 1e6:.2f} MSPS effective")
+                        t_report = now
+            except KeyboardInterrupt:
+                interrupted = True
+            finally:
+                arr.flush()
+                del arr
+                if filled < this_file:
+                    # Truncate the memmap down to what was actually captured, so
+                    # the file stays a valid .npy of the right length rather than
+                    # a full-size one padded with zeros that look like real data.
+                    part = np.load(fpath, mmap_mode="r")[:filled].copy()
+                    np.save(fpath, part)
+            written += filled
+            if filled > 0:
+                files.append({"file": fname, "samples": int(filled),
+                              "bytes": os.path.getsize(fpath)})
+            elif os.path.exists(fpath):
+                os.remove(fpath)
+            if interrupted:
+                break
+    finally:
+        elapsed = time.time() - t0
+        sidecar = dict(sidecar_meta)
+        sidecar.update({
+            "dtype": "structured: [('ch0_i','<i2'),('ch0_q','<i2'),('ch1_i','<i2'),('ch1_q','<i2')]",
+            "bytes_per_sample_row": CAPTURE_DTYPE.itemsize,
+            "total_samples": int(written),
+            "samples_per_file_max": rows_per_file,
+            "n_files": len(files),
+            "files": files,
+            "interrupted": interrupted,
+            "wall_clock_s": elapsed,
+            "effective_msps": (written / elapsed / 1e6) if elapsed > 0 else 0.0,
+        })
+        with open(os.path.join(outdir, "capture_meta.json"), "w") as f:
+            json.dump(sidecar, f, indent=2)
+
+    return written, files, interrupted, elapsed
+
+
+def cmd_capture(args):
+    print_header("CAPTURE -- radar I/Q to disk")
+    apply_session_defaults(args)
+    roles = session_roles(args)
+
+    if args.duration > RELIABLE_CAPTURE_SECONDS and not args.allow_long:
+        raise BringUpError(
+            f"--duration {args.duration:g} s exceeds the {RELIABLE_CAPTURE_SECONDS:g} s that "
+            "proved reliable on 2026-09-19. Two 120 s attempts failed that day (a broken-pipe "
+            "network error and a hard process kill) while every capture at or under 40 s "
+            "completed.\n"
+            "  Prefer several shorter captures -- they are also easier to analyse, since the "
+            "processing chain works one frame at a time anyway.\n"
+            f"  If you really want one long run: re-run with --allow-long. Captures now stream "
+            "to disk, so an interrupted long capture keeps whatever it got rather than losing "
+            "everything."
+        )
+
+    sdr = open_sdr(args.uri, args.buffer_size)
+    cfg = configure_rx(sdr, args.sample_rate, args.rf_bandwidth, args.lo,
+                       args.gain0, args.gain1, roles=roles)
+    fs = cfg["sample_rate_hz"]
+    n_samples = int(round(args.duration * fs))
+
+    # A quick coherence reading before committing. This is the check that would
+    # have reframed the whole 2026-09-19 afternoon: it takes a fraction of a
+    # second and tells you whether the capture you are about to take can
+    # support the conclusion you want from it.
+    ch0, ch1, = capture_samples(sdr, min(2_000_000, n_samples))
+    ref, surv = roles.split(ch0, ch1)
+    coh = dsp.coherence(ref, surv, fs=fs)
+    go, headline, detail = dsp.coherence_verdict(coh.value)
+    print(f"\nPre-capture coherence: {coh.describe()}")
+    print(f"  verdict: {headline} -- expected cancellation "
+          f"~{dsp.expected_cancellation_db(coh.value):.1f} dB")
+    for line in _wrap(detail, 74):
+        print(f"    {line}")
+    if not go and not args.force:
+        raise BringUpError(
+            f"Coherence {coh.value:.3f} is below the {dsp.COHERENCE_GO_NOGO:.2f} go/no-go line. "
+            "A moving-target capture from here will reproduce the 2026-09-19 null result.\n"
+            "  Re-aim the reference antenna -- `python3 bring_up.py monitor` shows this number "
+            "live while you do.\n"
+            "  A stationary-target test at short range IS still worth taking at this coherence "
+            "(that is the one thing that worked that day). To take it, re-run with --force, or "
+            "use --label to record what you are testing."
+        )
+
+    print(f"\nCapturing {args.duration:.1f} s ({n_samples:,} samples/channel, "
+          f"~{n_samples * CAPTURE_DTYPE.itemsize / 1e9:.2f} GB) -- streaming to disk. Ctrl-C "
+          "stops early and keeps what was captured.")
+    outdir = make_run_dir(args.outdir, f"capture_{args.label}" if args.label else "capture")
+
+    sidecar_meta = {
+        "timestamp": datetime.datetime.now().isoformat(),
+        "label": args.label,
+        "note": args.note,
+        "sample_rate_hz": fs,
+        "rf_bandwidth_hz": cfg["rf_bandwidth_hz"],
+        "lo_hz": cfg["lo_hz"],
+        "gain_control_mode_chan0": cfg["gain_control_mode_chan0"],
+        "gain_control_mode_chan1": cfg["gain_control_mode_chan1"],
+        "rx_hardwaregain_chan0_db": cfg["rx_hardwaregain_chan0_db"],
+        "rx_hardwaregain_chan1_db": cfg["rx_hardwaregain_chan1_db"],
+        "duration_s": args.duration,
+        "channel_roles": roles.to_dict(),
+        "pre_capture_coherence": coh.value,
+        "pre_capture_coherence_verdict": headline,
+    }
+    written, files, interrupted, elapsed = stream_capture(
+        sdr, outdir, n_samples, fs, sidecar_meta, args.max_file_bytes)
+
+    print(f"\n  wrote {written:,} samples ({written / fs:.2f} s) in {len(files)} file(s), "
+          f"{elapsed:.1f} s wall clock, {written / elapsed / 1e6:.2f} MSPS effective")
+    if interrupted:
+        print("  (interrupted -- the sidecar records the true length, so this capture is "
+              "still fully usable)")
+    dropped = 1.0 - (written / elapsed) / fs if elapsed > 0 else 0
+    if not interrupted and dropped > 0.02:
+        print(f"  WARNING: effective rate is {dropped * 100:.1f}% below the configured "
+              f"{fs / 1e6:.2f} MSPS -- the link may be dropping samples. A partially dropped "
+              "capture looks fine but corrupts every coherence measurement made from it.")
+    print(f"  {outdir}")
+    print(f"\nNext:  python3 bring_up.py analyze {outdir}")
+
+
+# =============================================================================
+# Mode 8: analyze -- the validated processing chain, offline
+# =============================================================================
+
+def cmd_analyze(args):
+    """Run the full chain over a recorded capture. No radio needed.
+
+    This is where the 2026-09-19 analysis stops being throwaway scripts. Every
+    countermeasure the field report arrived at -- self-ambiguity masking, the
+    subframe notch, Doppler-edge exclusion, track-before-detect -- is applied
+    by default, so a result here is already filtered for the artifact classes
+    that cost that session most of its time.
+    """
+    print_header(f"ANALYZE -- {args.capture}")
+    meta_path = os.path.join(args.capture, "capture_meta.json")
+    if not os.path.isfile(meta_path):
+        raise BringUpError(
+            f"No capture_meta.json in {args.capture!r}.\n"
+            "  Point this at one capture run directory, e.g.\n"
+            "    python3 bring_up.py analyze captures/coherence_20260919_205825"
+        )
+    with open(meta_path) as f:
+        meta = json.load(f)
+
+    fs = float(meta["sample_rate_hz"])
+    lo_hz = float(meta.get("lo_hz", DEFAULT_LO_HZ))
+    total = int(meta["total_samples"])
+    roles = dsp.ChannelRoles.from_dict(meta.get("channel_roles")) if not args.ref_chan else \
+        dsp.ChannelRoles(ref_chan=int(args.ref_chan), surv_chan=1 - int(args.ref_chan),
+                         source="--ref-chan override")
+
+    frame = int(args.frame_samples)
+    n_frames = min(int(args.frames), max(1, total // frame))
+    print(f"  {total:,} samples ({total / fs:.1f} s) at {fs / 1e6:.3f} MSPS, LO {lo_hz / 1e6:.3f} MHz")
+    print(f"  {roles.describe()}")
+    if "channel_roles" not in meta:
+        print("  (this capture predates role recording; reading it under the confirmed "
+              "wiring for this rig -- pass --ref-chan to override)")
+    print(f"  analysing {n_frames} frame(s) of {frame:,} samples "
+          f"({frame / fs * 1e3:.1f} ms each)")
+
+    # --- self-ambiguity, once per capture ---------------------------------
+    ch0, ch1, _ = dsp.load_capture(args.capture, max_samples=frame)
+    ref, surv = roles.split(ch0, ch1)
+    print("\nReference-channel self-ambiguity (the illuminator correlating with itself):")
+    self_amb = dsp.self_ambiguity(ref, fs, max_delay_samples=args.max_delay,
+                                  max_doppler_hz=args.max_doppler)
+    prof, floor = dsp.self_ambiguity_profile(self_amb)
+    hot = np.argsort(prof)[::-1][:8]
+    print(f"  {'delay':>7} {'level':>9}   verdict")
+    for d in sorted(hot):
+        verdict = "ILLUMINATOR SELF-STRUCTURE" if prof[d] > 10 else \
+                  ("elevated" if prof[d] > 6 else "ordinary")
+        print(f"  {d:7d} {prof[d]:+8.1f} dB   {verdict}")
+    print("  Any bin flagged ILLUMINATOR SELF-STRUCTURE is the transmitter's own waveform.")
+    print("  It is not clutter and not a target, and it is masked out below.")
+
+    # --- per-frame chain ---------------------------------------------------
+    tbd = dsp.TrackBeforeDetect(n_frames=max(4, n_frames), min_hits=max(3, n_frames // 2),
+                                snr_threshold_db=args.snr_threshold)
+    tbd_scaled = False
+    print(f"\nPer-frame chain (cancellation: {args.cancel}):")
+    print(f"  {'#':>3} {'coh':>6} {'cancel':>8} {'delay':>7} {'doppler':>9} {'snr':>7}  track")
+    rows = []
+    verdict = None
+    for i in range(n_frames):
+        ch0, ch1, _ = dsp.load_capture(args.capture, max_samples=frame, offset=i * frame)
+        ref, surv = roles.split(ch0, ch1)
+        fr = dsp.process_frame(
+            ref, surv, fs, lo_hz,
+            cancel=None if args.cancel == "none" else args.cancel,
+            n_taps=args.taps, n_batches=args.batches,
+            max_delay_samples=args.max_delay, max_doppler_hz=args.max_doppler,
+            self_amb=None if args.no_self_ambiguity_mask else self_amb,
+        )
+        if not tbd_scaled:
+            tbd.scale_to(fr.caf)          # smoothness limits from the real search span
+            tbd_scaled = True
+        verdict = tbd.update(fr.detection)
+        canc = f"{fr.cancellation.cancellation_db:7.2f}" if fr.cancellation else "      -"
+        if fr.detection:
+            print(f"  {i:3d} {fr.coherence.value:6.3f} {canc} "
+                  f"{fr.detection.delay_samples:7d} {fr.detection.doppler_hz:+9.0f} "
+                  f"{fr.detection.snr_db:6.1f}  {'HIT' if verdict.confirmed else '-'}")
+        else:
+            print(f"  {i:3d} {fr.coherence.value:6.3f} {canc} "
+                  f"{'-':>7} {'-':>9} {'-':>7}  -")
+        rows.append({
+            "frame": i, "coherence": fr.coherence.value,
+            "cancellation_db": fr.cancellation.cancellation_db if fr.cancellation else None,
+            "detection": dataclasses.asdict(fr.detection) if fr.detection else None,
+        })
+        if i == 0:
+            print(f"      mask: {fr.mask.summary()}")
+
+    print()
+    print("=" * 70)
+    if verdict and verdict.confirmed:
+        print(f"TRACK CONFIRMED: {verdict.reason}")
+        print("  A peak that persists AND moves smoothly across frames. This is the one")
+        print("  pattern the 2026-09-19 artifacts could not produce -- every one of them sat")
+        print("  at a fixed delay/Doppler. Worth following up.")
+    else:
+        print(f"NO CONFIRMED TRACK: {verdict.reason if verdict else 'no frames analysed'}")
+        print("  Single-frame peaks above threshold are expected and are not detections --")
+        print("  LTE's own structure and static multipath both produce them. A detection")
+        print("  requires persistence AND smooth movement across frames.")
+    print("=" * 70)
+
+    out = os.path.join(args.capture, "analysis_results.json")
+    with open(out, "w") as f:
+        json.dump({
+            "capture": args.capture,
+            "channel_roles": roles.to_dict(),
+            "params": {"frame_samples": frame, "frames": n_frames, "cancel": args.cancel,
+                       "taps": args.taps, "batches": args.batches,
+                       "max_delay": args.max_delay, "max_doppler": args.max_doppler,
+                       "self_ambiguity_mask": not args.no_self_ambiguity_mask},
+            "self_ambiguity_floor_db": floor,
+            "self_ambiguity_hot_bins": {int(d): float(prof[d]) for d in sorted(hot)},
+            "frames": rows,
+            "track_confirmed": bool(verdict.confirmed) if verdict else False,
+            "track_reason": verdict.reason if verdict else None,
+        }, f, indent=2)
+    print(f"Saved: {out}")
+
+
+def cmd_static(args):
+    """Stationary-target test -- field report Trial A, made repeatable.
+
+    This is the one technique that produced a clean, confirmed detection on
+    2026-09-19, and it needs no Doppler processing because a static target has
+    no Doppler. It was done by hand that day; recommendation 6 asks for it at
+    3/6/10 m in one continuous capture, to turn it into a sensitivity-vs-range
+    curve. That is a lot of arithmetic to do by hand three times, so: here.
+    """
+    print_header(f"STATIC -- stationary-target test on {args.capture}")
+    meta_path = os.path.join(args.capture, "capture_meta.json")
+    if not os.path.isfile(meta_path):
+        raise BringUpError(f"No capture_meta.json in {args.capture!r}.")
+    with open(meta_path) as f:
+        meta = json.load(f)
+
+    fs = float(meta["sample_rate_hz"])
+    total = int(meta["total_samples"])
+    roles = dsp.ChannelRoles.from_dict(meta.get("channel_roles")) if args.ref_chan is None else \
+        dsp.ChannelRoles(ref_chan=int(args.ref_chan), surv_chan=1 - int(args.ref_chan),
+                         source="--ref-chan override")
+    seg_samples = int(round(args.segment * fs))
+    n_segments = max(1, total // seg_samples)
+
+    print(f"  {total / fs:.1f} s at {fs / 1e6:.3f} MSPS, {roles.describe()}")
+    if meta.get("note"):
+        print(f"  note: {meta['note']}")
+    print(f"  {n_segments} segments of {args.segment:g} s\n")
+
+    # One segment at a time: a 30 s capture is 300 M samples, which as
+    # complex64 across two channels would be ~5 GB held at once.
+    segs = []
+    for i in range(n_segments):
+        ch0, ch1, _ = dsp.load_capture(args.capture, max_samples=seg_samples,
+                                       offset=i * seg_samples)
+        ref, surv = roles.split(ch0, ch1)
+        segs.append(dsp.segment_stats(ref, surv, fs, index=i, t_start=i * args.segment))
+
+    res = dsp.static_target_verdict(segs, args.event_start, args.event_end,
+                                    min_significance=args.min_significance)
+
+    ratios = np.array([s.ratio_db for s in segs])
+    lo_r, hi_r = ratios.min(), ratios.max()
+    span = max(hi_r - lo_r, 1e-6)
+    print(f"  {'t (s)':>9} {'surv RMS':>9} {'ref RMS':>9} {'ratio dB':>9} {'coh':>6}  "
+          f"surv/ref ratio")
+    for s in segs:
+        inside = (args.event_start is not None and args.event_end is not None
+                  and s.t_start >= args.event_start and s.t_end <= args.event_end)
+        bar = "#" * int(round((s.ratio_db - lo_r) / span * 34))
+        print(f"  {s.t_start:5.1f}-{s.t_end:3.0f} {s.surv_rms:9.1f} {s.ref_rms:9.1f} "
+              f"{s.ratio_db:9.2f} {s.coherence:6.3f}  {bar:<34}"
+              f"{' <- event' if inside else ''}")
+
+    print()
+    print("=" * 70)
+    if res.detected:
+        print("STATIONARY TARGET DETECTED")
+    elif res.rise_db is None:
+        print("TIME SERIES ONLY")
+    else:
+        print("NO STATIONARY TARGET CONFIRMED")
+    for line in _wrap(res.reason, 68):
+        print(f"  {line}")
+    if res.rise_db is not None:
+        print(f"\n  control periods {res.baseline_ratio_db:+.2f} dB "
+              f"(scatter {res.baseline_sigma_db:.2f} dB), "
+              f"event {res.event_ratio_db:+.2f} dB")
+    if res.drift_warning:
+        print()
+        for line in _wrap("DRIFT: " + res.drift_warning, 68):
+            print(f"  {line}")
+    print("=" * 70)
+
+    out = os.path.join(args.capture, "static_test_results.json")
+    with open(out, "w") as f:
+        json.dump({
+            "capture": args.capture, "channel_roles": roles.to_dict(),
+            "segment_s": args.segment,
+            "event_start_s": args.event_start, "event_end_s": args.event_end,
+            "segments": [dataclasses.asdict(s) for s in segs],
+            "baseline_ratio_db": res.baseline_ratio_db,
+            "baseline_sigma_db": res.baseline_sigma_db,
+            "event_ratio_db": res.event_ratio_db,
+            "rise_db": res.rise_db, "significance": res.significance,
+            "global_rise_db": res.global_rise_db,
+            "global_significance": res.global_significance,
+            "drift_warning": res.drift_warning,
+            "detected": res.detected, "reason": res.reason,
+        }, f, indent=2)
+    print(f"Saved: {out}")
+
+
+def cmd_selftest(args):
+    print_header("SELFTEST -- DSP chain validation (no hardware needed)")
+    dsp.run_self_tests()
+    print("\nThe processing chain matches its known-answer tests. This covers the two")
+    print("analysis bugs that cost most of the 2026-09-19 session -- a Doppler search")
+    print("pinned to its own window boundary, and a correlation convention that put")
+    print("echoes at negative lag -- plus the channel-role swap that hides them entirely.")
 
 
 # =============================================================================
@@ -905,12 +1860,21 @@ def build_parser():
     p.add_argument("--sample-rate", type=float, default=10e6,
                     help="RX sample rate, Hz (hard-capped at the measured 10 MSPS link ceiling)")
     p.add_argument("--rf-bandwidth", type=float, default=10e6, help="RX analog filter bandwidth, Hz")
-    p.add_argument("--gain0", type=float, default=30.0, help="chan0 (reference) rx_hardwaregain, dB")
-    p.add_argument("--gain1", type=float, default=50.0, help="chan1 (surveillance) rx_hardwaregain, dB")
+    p.add_argument("--gain0", type=float, default=DEFAULT_GAIN0_DB,
+                    help="chan0 (surveillance on this rig) rx_hardwaregain, dB")
+    p.add_argument("--gain1", type=float, default=DEFAULT_GAIN1_DB,
+                    help="chan1 (reference on this rig) rx_hardwaregain, dB")
+    p.add_argument("--ref-chan", type=int, default=None, choices=[0, 1],
+                    help="which logical channel carries the REFERENCE antenna. Default: from "
+                         "the session file, else chan1 (confirmed by disconnect test on this rig)")
     p.add_argument("--buffer-size", type=int, default=2 ** 17, help="rx buffer size (must be power of 2)")
     p.add_argument("--outdir", default="./captures", help="base output directory")
 
     sub = p.add_subparsers(dest="mode", required=True)
+
+    sub.add_parser("doctor", help="Preflight: environment, driver, board, disk, session")
+
+    sub.add_parser("selftest", help="Validate the DSP chain (no hardware needed)")
 
     sp = sub.add_parser("sweep", help="Survey the band 1805-1880 MHz, find LTE carriers")
     sp.add_argument("--lo-start", type=float, default=1805e6)
@@ -923,14 +1887,18 @@ def build_parser():
     sp.add_argument("--channel", type=int, default=0, choices=[0, 1])
 
     gp = sub.add_parser("gains", help="ADC headroom / clipping check, per channel")
-    gp.add_argument("--lo", type=float, default=1842.5e6)
+    gp.add_argument("--lo", type=float, default=DEFAULT_LO_HZ)
 
     mp = sub.add_parser("mapping", help="Identify which logical channel = which SMA port")
-    mp.add_argument("--lo", type=float, default=1842.5e6)
-    mp.add_argument("--label", default=None, help="tag for this run, e.g. 'baseline' or 'chan0-disconnected'")
+    mp.add_argument("--lo", type=float, default=DEFAULT_LO_HZ)
+    mp.add_argument("--label", default=None, help="tag for this run, e.g. 'baseline' or 'ref-disconnected'")
+    mp.add_argument("--disconnected", choices=["reference", "surveillance"], default=None,
+                     help="which antenna is unplugged for THIS run. Set it and the tool works "
+                          "out the channel mapping for you and saves it to the session file, "
+                          "instead of leaving you to infer and remember it")
 
     cp = sub.add_parser("coherence", help="Go/no-go phase-coherence gate (THE important one)")
-    cp.add_argument("--lo", type=float, default=1842.5e6)
+    cp.add_argument("--lo", type=float, default=DEFAULT_LO_HZ)
     cp.add_argument("--duration", type=float, default=1.0, help="capture length, seconds")
     cp.add_argument("--block-size", type=int, default=4096, help="samples per phase-estimate block")
     cp.add_argument("--xcorr-samples", type=int, default=200000,
@@ -940,22 +1908,99 @@ def build_parser():
     cp.add_argument("--max-file-bytes", type=int, default=EXFAT_SAFE_MAX_FILE_BYTES,
                      help="max bytes per capture chunk file (must stay under exFAT's 4 GiB limit)")
 
+    mo = sub.add_parser("monitor",
+                        help="Live inter-channel coherence readout -- use while aiming the "
+                             "reference antenna (field report rec 2)")
+    mo.add_argument("--lo", type=float, default=DEFAULT_LO_HZ)
+    mo.add_argument("--frame-samples", type=int, default=400_000,
+                     help="samples per coherence estimate (40 ms at 10 MSPS)")
+    mo.add_argument("--interval", type=float, default=0.3, help="seconds between readings")
+
+    cap = sub.add_parser("capture", help="Record radar I/Q to disk (streamed, duration-capped)")
+    cap.add_argument("--lo", type=float, default=DEFAULT_LO_HZ)
+    cap.add_argument("--duration", type=float, default=30.0, help="capture length, seconds")
+    cap.add_argument("--label", default=None,
+                      help="short tag for the run directory, e.g. 'walk-3m' or 'aircraft'")
+    cap.add_argument("--note", default=None,
+                      help="free text recorded in the sidecar -- what you were testing, "
+                           "where the target was, what you expected")
+    cap.add_argument("--allow-long", action="store_true",
+                      help=f"permit --duration above {RELIABLE_CAPTURE_SECONDS:g} s "
+                           "(two 120 s attempts failed on 2026-09-19)")
+    cap.add_argument("--force", action="store_true",
+                      help="capture even if pre-capture coherence is below the go/no-go line")
+    cap.add_argument("--max-file-bytes", type=int, default=EXFAT_SAFE_MAX_FILE_BYTES,
+                      help="max bytes per capture chunk file (must stay under exFAT's 4 GiB limit)")
+
+    an = sub.add_parser("analyze", help="Run the full processing chain over a capture (no radio)")
+    an.add_argument("capture", help="capture run directory, e.g. captures/capture_walk-3m_...")
+    an.add_argument("--frames", type=int, default=20, help="how many frames to process")
+    an.add_argument("--frame-samples", type=int, default=1_000_000,
+                     help="samples per frame (100 ms at 10 MSPS -> 10 Hz Doppler resolution)")
+    an.add_argument("--cancel", choices=["eca-b", "clean", "none"], default="eca-b",
+                     help="clutter cancellation method")
+    an.add_argument("--taps", type=int, default=64, help="ECA-B delay taps")
+    an.add_argument("--batches", type=int, default=8, help="ECA-B batches")
+    an.add_argument("--max-delay", type=int, default=300, help="delay bins to search")
+    an.add_argument("--max-doppler", type=float, default=2000.0, help="Doppler half-span, Hz")
+    an.add_argument("--snr-threshold", type=float, default=10.0,
+                     help="per-frame SNR a peak must exceed to count toward a track")
+    stt = sub.add_parser("static",
+                         help="Stationary-target test: per-segment surveillance/reference "
+                              "power ratio (field report Trial A, rec 6)")
+    stt.add_argument("capture", help="capture run directory")
+    stt.add_argument("--segment", type=float, default=1.0, help="segment length, seconds")
+    stt.add_argument("--event-start", type=float, default=None,
+                     help="seconds into the capture when the target appeared")
+    stt.add_argument("--event-end", type=float, default=None,
+                     help="seconds into the capture when the target left")
+    stt.add_argument("--min-significance", type=float, default=3.0,
+                     help="how many baseline sigmas the ratio must rise to count")
+
+    an.add_argument("--no-self-ambiguity-mask", action="store_true",
+                     help="disable self-ambiguity masking (field report rec 3) -- for "
+                          "comparison against how the 2026-09-19 analysis was run")
+
     return p
 
 
 def main():
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
+
+    # Which options the user actually typed, so apply_session_defaults() can
+    # tell "not passed" from "passed a value equal to the default". Comparing
+    # against parser defaults cannot distinguish those, and getting it wrong
+    # would let a stale session file silently override an explicit flag.
+    typed = set()
+    for token in sys.argv[1:]:
+        if token.startswith("--"):
+            typed.add(token[2:].split("=")[0].replace("-", "_"))
+    args.explicitly_set = typed
+
     os.makedirs(args.outdir, exist_ok=True)
     try:
         {
+            "doctor": cmd_doctor,
+            "selftest": cmd_selftest,
             "sweep": cmd_sweep,
             "gains": cmd_gains,
             "mapping": cmd_mapping,
             "coherence": cmd_coherence,
+            "monitor": cmd_monitor,
+            "capture": cmd_capture,
+            "analyze": cmd_analyze,
+            "static": cmd_static,
         }[args.mode](args)
     except BringUpError as e:
         sys.stderr.write(f"\nERROR: {e}\n")
         sys.exit(1)
+    except dsp.CaptureError as e:
+        sys.stderr.write(f"\nERROR reading capture: {e}\n")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.stderr.write("\nInterrupted.\n")
+        sys.exit(130)
 
 
 if __name__ == "__main__":
