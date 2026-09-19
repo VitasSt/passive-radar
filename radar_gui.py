@@ -16,12 +16,26 @@ signal processing (Doppler waterfall + a first-pass cross-ambiguity
 range-Doppler map) needed to show a drone flyby to an audience.
 
 ============================== HONESTY NOTE ==============================
-The Range-Doppler ("CAF") view is a first-pass implementation written the
-night before a demo, verified against synthetic (not real recorded drone)
-echoes -- see the in-app Guide tab and the caveats printed on that tab for
-what it can and can't tell you. It is a useful "is something moving out
-there" indicator, not a calibrated range/velocity instrument.
+The Range-Doppler ("CAF") view is NOT a calibrated range/velocity instrument.
+It now runs the same validated chain as the CLI (pcr_dsp.py): clutter
+cancellation, self-ambiguity masking, the LTE subframe notch, Doppler-edge
+exclusion and track-before-detect. That removes the artifact classes which
+cost the 2026-09-19 session most of its time, but it does not lift the
+physical limit found that day -- with inter-channel coherence at 0.2-0.6,
+cancellation reaches only a few dB and a weak moving target stays buried.
+Read the live coherence meter first; it tells you whether this tab can work
+at all right now.
 ============================================================================
+
+Changes after the 2026-09-19/20 field session:
+  * Channel roles are explicit. This file used to pass (chan0, chan1) to the
+    CAF as (reference, surveillance). On this rig chan0 is the SURVEILLANCE
+    antenna, so the arguments were reversed -- which moves a real echo to
+    NEGATIVE delay, while the code only ever looked at the first
+    max_delay_samples of the positive axis. The live Range-Doppler view could
+    not have shown a target no matter what flew past it.
+  * The DSP moved to pcr_dsp.py, shared with bring_up.py and self-tested.
+  * A live coherence meter (field report rec 2) sits on the Live Radar tab.
 """
 
 import os
@@ -48,6 +62,7 @@ from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
 import bring_up as bu  # reuse the verified dylib bootstrap + hardware layer
+import pcr_dsp as dsp  # the validated, self-tested processing chain
 
 
 # =============================================================================
@@ -60,12 +75,26 @@ class SharedConfig:
         self.uri = "ip:192.168.3.1"
         self.sample_rate = 10e6
         self.rf_bandwidth = 10e6
-        self.lo = 1842.5e6
-        self.gain0 = 30.0
-        self.gain1 = 50.0
+        # Known-good 2026-09-19 site values, and the confirmed channel roles.
+        # Site-specific: a new location needs a fresh sweep.
+        self.lo = bu.DEFAULT_LO_HZ
+        self.gain0 = bu.DEFAULT_GAIN0_DB
+        self.gain1 = bu.DEFAULT_GAIN1_DB
         self.buffer_size = 2 ** 17
         self.outdir = "./captures"
+        self.roles = dsp.DEFAULT_ROLES
         self.last_applied = None  # dict from configure_rx's readback, once tested
+        self.load_session()
+
+    def load_session(self):
+        """Pick up whatever sweep/gains last settled on, same as the CLI does."""
+        session = bu.load_session(self.outdir)
+        for key in ("lo", "gain0", "gain1", "sample_rate", "rf_bandwidth"):
+            if key in session:
+                setattr(self, key, float(session[key]))
+        if "channel_roles" in session:
+            self.roles = dsp.ChannelRoles.from_dict(session["channel_roles"])
+        return session
 
 
 class HwBusy:
@@ -108,10 +137,16 @@ def run_async(root, hw_busy, label, task, on_success, on_error):
     def worker():
         try:
             result = task()
-        except Exception as e:  # noqa: BLE001
-            root.after(0, lambda: (hw_busy.release(), on_error(e)))
+        except Exception as exc:  # noqa: BLE001
+            # `exc` MUST be bound as a default argument. Python 3 deletes the
+            # except-clause name when the block exits, and this lambda runs
+            # later, on the Tk main thread -- so capturing it by closure gave
+            # "NameError: cannot access free variable 'e'" instead of the real
+            # error. Every hardware failure in this GUI reported that NameError
+            # rather than the diagnostic it was trying to show.
+            root.after(0, lambda exc=exc: (hw_busy.release(), on_error(exc)))
             return
-        root.after(0, lambda: (hw_busy.release(), on_success(result)))
+        root.after(0, lambda result=result: (hw_busy.release(), on_success(result)))
 
     threading.Thread(target=worker, daemon=True).start()
     return True
@@ -147,66 +182,16 @@ def welch_psd_db(chan, fs, nperseg=256):
     return f, 10 * np.log10(pxx / (bu.FULL_SCALE ** 2) + 1e-20)
 
 
-def compute_caf(ref, surv, fs, max_doppler_hz, n_doppler, max_delay_samples):
-    """Cross-ambiguity function between a reference (direct-signal) channel
-    and a surveillance channel: for each candidate Doppler shift, frequency-
-    shift ("dechirp") the surveillance signal by that amount and correlate
-    it against the reference across a window of delays. A moving reflector
-    (a drone) shows up as a blob away from zero-Doppler, at a delay
-    corresponding to the extra path length its echo travelled versus the
-    direct path.
-
-    Convention (verified against synthetic echoes with a known injected
-    delay/Doppler before shipping -- see the DSP self-test at the bottom of
-    this file): index [i, d] holds |correlation| for Doppler bin i and delay
-    d samples, where positive d means the surveillance echo arrives d
-    samples AFTER the reference signal -- the physically expected sign for
-    a reflected path, which is always >= the direct path length.
-    """
-    n = len(ref)
-    n_fft = 1
-    while n_fft < 2 * n:
-        n_fft *= 2
-    # Hann window on both channels before FFT -- reduces spectral leakage,
-    # i.e. keeps a strong nearby bin from smearing across the whole delay
-    # axis and burying a weak target under its sidelobes.
-    win = np.hanning(n)
-    ref_fft = np.fft.fft(ref * win, n_fft)
-    t = np.arange(n) / fs
-    doppler_bins = np.linspace(-max_doppler_hz, max_doppler_hz, n_doppler)
-    caf = np.empty((n_doppler, max_delay_samples))
-    for i, fd in enumerate(doppler_bins):
-        shifted = surv * win * np.exp(-2j * np.pi * fd * t)
-        surv_fft = np.fft.fft(shifted, n_fft)
-        cc = np.fft.ifft(surv_fft * np.conj(ref_fft))
-        caf[i, :] = np.abs(cc[:max_delay_samples])
-    return caf, doppler_bins
-
-
-def _dsp_self_test():
-    """Runs once at import: injects a known delay+Doppler echo and checks
-    compute_caf() recovers it. If this ever fails (e.g. someone 'simplifies'
-    the FFT ordering back to the wrong convention), fail loud at startup
-    instead of quietly mislabeling echoes during a demo."""
-    fs = 10e6
-    n = 20000
-    rng = np.random.default_rng(0)
-    ref = rng.standard_normal(n) + 1j * rng.standard_normal(n)
-    true_delay, true_doppler = 37, 120.0
-    t = np.arange(n) / fs
-    surv = np.zeros(n, dtype=complex)
-    surv[true_delay:] = 0.8 * ref[: n - true_delay] * np.exp(2j * np.pi * true_doppler * t[true_delay:])
-    caf, doppler_bins = compute_caf(ref, surv, fs, 500.0, 41, 100)
-    i, d = np.unravel_index(np.argmax(caf), caf.shape)
-    if d != true_delay or abs(doppler_bins[i] - true_doppler) > 15:
-        raise AssertionError(
-            f"compute_caf() self-test failed: found delay={d} doppler={doppler_bins[i]:.1f} "
-            f"Hz, expected delay={true_delay} doppler~{true_doppler} Hz. Do not trust the "
-            "Range-Doppler tab until this is fixed."
-        )
-
-
-_dsp_self_test()
+# The cross-ambiguity function, clutter cancellation, masking and
+# track-before-detect all live in pcr_dsp.py now, shared with bring_up.py.
+# They used to be defined here, which meant the GUI and the CLI could disagree
+# about what a "detection" is -- and in practice they did, because this file
+# called the CAF with the reference and surveillance channels the wrong way
+# round while the offline analysis did not.
+#
+# The self-test still runs at import, but it is now the whole suite rather
+# than one CAF check: a failure here means do not trust the Range-Doppler tab.
+dsp.run_self_tests(verbose=False)
 
 
 # =============================================================================
@@ -225,17 +210,75 @@ audience. It does NOT replace a validated radar processing chain -- treat
 the Live Radar tab as "does something appear to be moving out there," not
 as a calibrated instrument.
 
+THE SHORT VERSION
+  Open the CALIBRATION tab and click "Start guided calibration". It does
+  everything below for you, stops whenever an antenna or a cable needs
+  moving, and applies the results at the end. The rest of this guide
+  explains what it's doing, and how to do it by hand if you'd rather.
+
 RUN ORDER (don't skip steps, especially before a demo)
+  0. `python3 bring_up.py doctor` in a terminal -- interpreter, driver,
+     board, disk and saved session, all checked in one pass.
+  0b. CALIBRATION -- the guided version of steps 1 and 2 below.
   1. Configure   -- set sample rate / gains / LO, apply, confirm readback.
+                    Defaults come from captures/session.json if sweep and
+                    gains have already run, so this is usually just "Apply".
   2. Diagnostics -- Sweep, Gains, Mapping, Coherence, IN THAT ORDER.
-                    Coherence is the go/no-go gate: if it doesn't PASS,
-                    nothing downstream (including Live Radar) means anything.
-  3. Live Radar   -- only after Coherence PASSES. Start Live, watch the
-                    Waterfall tab for signal presence, watch Range-Doppler
-                    for a moving-target blob during a flyby.
+                    Coherence is the go/no-go gate, and it has TWO parts:
+                    phase coherence (does the receiver share a clock -- it
+                    always will) and inter-channel coherence (can clutter
+                    cancellation do anything -- often it cannot). A phase
+                    PASS with a coherence NO-GO is shown as such, because
+                    reading that combination as a clean pass is what made
+                    the 2026-09-19 moving-target trials look worth running.
+  3. Live Radar   -- watch the coherence meter FIRST. If it is red, fix the
+                    reference antenna pointing before anything else; that
+                    is the highest-leverage change available. Then the
+                    Waterfall tab for signal presence, then Range-Doppler.
+
+THE CHANNEL MAPPING, WHICH IS NOT WHAT YOU MIGHT ASSUME
+  On this rig chan0 = RX1 = SURVEILLANCE and chan1 = RX2 = REFERENCE,
+  confirmed by an antenna-disconnect test. That is the reverse of the
+  naming convention this tool originally used in its labels, and the
+  reversal was not cosmetic: passing the channels to the cross-ambiguity
+  function the wrong way round moves a real echo to NEGATIVE delay, which
+  is outside the window anything searches. Roles are now explicit
+  everywhere, shown on the Configure tab, and written into every capture
+  sidecar. Re-run Diagnostics -> Mapping with the "disconnected" setting if
+  you ever recable.
 
 TAB-BY-TAB
 ----------
+CALIBRATION  <-- start here on arriving at a site
+  Runs the whole bring-up and stops only for things you have to do
+  physically. Every measurement is automatic; the gain tuning iterates to
+  the right answer instead of making you read a recommendation and retype
+  it. It will ask you to:
+
+    1.  confirm both antennas are connected and aimed at the tower
+    2.  DISCONNECT the reference antenna  (this is how it learns which SMA
+        port is which logical channel -- genuinely not guessable, and
+        everything downstream depends on it)
+    3.  RECONNECT it  (verified: a partial reconnect reads as "weak
+        signal", not as an error, so it checks the level came back)
+    4.  aim BOTH antennas at the tower, for the hardware coherence check
+    5.  turn the SURVEILLANCE antenna toward what you want to watch
+    6.  aim the REFERENCE antenna against a live coherence reading
+
+  Each stop shows what to do and waits for a DONE button. Where a step can
+  fail usefully -- no carrier found, gain won't settle, the disconnect was
+  ambiguous, hardware coherence failed -- you get RETRY / CONTINUE ANYWAY /
+  ABORT with an explanation of what the failure means.
+
+  At the end it writes LO, both gains, the measured channel roles and the
+  coherence results to captures/session.json, updates the other tabs, and
+  the CLI picks the same file up. Nothing is saved until that last step, so
+  aborting partway leaves your previous settings alone.
+
+  Step 6 is the one worth lingering on. Coherence is what decides whether
+  any moving-target work can succeed, and antenna pointing is the only
+  thing that moves it much.
+
 CONFIGURE
   Sets sample rate, RF bandwidth, LO, and per-channel gain, and applies them
   to the board. All frequency fields are in Hz, not MHz -- e.g. for
@@ -280,69 +323,85 @@ LIVE RADAR -> Waterfall
   updated. It's the fast, robust view -- if you only trust one live tab
   during a demo, trust this one.
 
-LIVE RADAR -> Range-Doppler
-  Computes a cross-ambiguity function (CAF) between the reference (chan0)
-  and surveillance (chan1) channels: for each candidate Doppler shift, it
-  "dechirps" the surveillance signal and correlates it against the
-  reference across a window of time delays. A moving reflector shows up as
-  a bright blob away from zero-Doppler/zero-delay.
+LIVE RADAR -> Coherence meter (the strip above the plots)
+  READ THIS FIRST, before either plot. It shows inter-channel coherence:
+  how much of what the surveillance antenna hears is explainable from what
+  the reference antenna hears. The 2026-09-19 session established that
+  clutter cancellation tracks this number directly:
 
-  CAVEATS -- read these before you present this tab to anyone:
-    - The big bright region at/near zero-Doppler, zero-delay is the DIRECT
-      signal leakage (the illuminator's own transmission arriving directly
-      at both antennas) -- it is always huge and is NOT a target. The
-      color scale is deliberately clipped so this region doesn't wash out
-      everything else, but it will still show as a solid bright patch in
-      the middle of the plot. That's expected, not a bug. A full band
-      around zero-delay (any Doppler) and around zero-Doppler (any delay)
-      is excluded from the "TARGET" scoring for the same reason.
-    - *** IMPORTANT: LTE ITSELF PRODUCES FALSE "TARGETS" ***
-      LTE downlink signals contain strong periodic structure (cyclic
-      prefixes, PSS/SSS/CRS synchronization signals) that is DESIGNED to
-      autocorrelate well -- that's how phones find and lock onto a cell.
-      That same property means the CAF can show a real, repeatable
-      correlation peak away from zero-Doppler/zero-delay that has NOTHING
-      to do with a moving target -- it's the illuminator's own waveform
-      structure, or static multipath (walls, furniture, terrain)
-      re-detected at its fixed range/Doppler. This is a well-known, hard
-      problem in real LTE-based passive radar; the standard fix is
-      direct-signal & clutter cancellation (e.g. ECA-type algorithms)
-      BEFORE computing the CAF. That is NOT implemented in this version --
-      this tool does the CAF on raw captured data only. Expect the
-      "TARGET" indicator to light up on static structure sometimes, not
-      only on genuinely moving things. If you see it light up and NOTHING
-      is moving, that's this limitation, not a drone.
-    - Practical takeaway: watch for a blob that MOVES/CHANGES across
-      successive frames during an actual flyby -- that's much more
-      trustworthy than any single frame's "TARGET" flag. A static peak
-      that sits in the same place frame after frame, flyby or not, is
-      LTE/clutter structure, not a target.
-    - The Doppler axis assumes a roughly monostatic geometry to convert Hz
-      to an approximate m/s; real bistatic Doppler also depends on the
-      target's position relative to the illuminator and your receiver, so
-      treat the velocity number as a rough order-of-magnitude estimate.
+      coherence 0.20-0.35  ->  1.6-1.9 dB cancellation   (nothing works)
+      coherence 0.63       ->  5.6-5.9 dB                (static target only)
+      coherence 0.87       ->  6.7 dB                    (best measured)
+      perfectly coherent   ->  32 dB                     (synthetic ceiling)
+
+  Below 0.5 the meter turns red and a moving-target search is not worth
+  running -- that is not pessimism, it is what that session measured. The
+  meter exists so you can aim the reference antenna and watch the number
+  respond, which is the single highest-leverage thing you can do in the
+  field. `python3 bring_up.py monitor` is the same readout in the terminal.
+
+  If the meter notes a "ridge ... = illuminator", a stronger correlation
+  peak sits at a delay too large to be a direct path. That is the
+  transmitter's own waveform, not coherence, and it is ignored.
+
+LIVE RADAR -> Range-Doppler
+  Cross-ambiguity function between the REFERENCE and SURVEILLANCE channels
+  (which logical channel is which comes from the confirmed mapping, shown
+  on the Configure tab -- on this rig chan0 is surveillance). A moving
+  reflector appears as a blob away from zero-Doppler/zero-delay.
+
+  What now runs before anything is scored:
+    - direct-signal / zero-delay band excluded (any Doppler);
+    - zero-Doppler band excluded (any delay) -- static clutter;
+    - LTE 1 kHz subframe harmonics notched. A persistent symmetric pair at
+      +/-2000 Hz survived both cancellation and 40-frame integration on
+      2026-09-19; it was frame timing, not a target;
+    - Doppler search-window edges excluded. A wide search used to pin its
+      peak to the exact boundary and flip-flop between +4000 and -4000 Hz
+      between consecutive seconds, which no aircraft can do;
+    - self-ambiguity masking. The reference channel is correlated against
+      ITSELF once per session; delay bins where the illuminator correlates
+      with its own waveform are removed. On 2026-09-19 that would have
+      killed the 15-18 and 222-sample bins -- chased across two separate
+      trials -- before any cross-channel processing ran;
+    - clutter cancellation (ECA-B or CLEAN, selectable above the plot).
+
+  TARGET is decided by TRACK-BEFORE-DETECT, not by one frame. A peak must
+  persist across frames AND move smoothly to flag. Every artifact chased
+  on 2026-09-19 sat at a fixed delay/Doppler, so none of them can. The
+  reason line under the indicator says why it is not flagging, which is
+  usually more informative than the flag itself.
+
+  STILL TRUE, and no amount of processing fixes it:
+    - The Doppler axis assumes roughly monostatic geometry to convert Hz to
+      m/s. Real bistatic Doppler depends on target position relative to
+      both the illuminator and the receiver -- order of magnitude only.
     - The delay/range axis is UNCALIBRATED excess path length (c * delay),
-      not a true target range -- there's no known-position reference target
-      used to calibrate out cable-length / system delay offsets yet.
-    - This algorithm was written and synthetic-data-verified the night
-      before first use, and its FFT/lag convention was checked against a
-      synthetic known echo (see the self-test that runs at startup). It has
-      NOT been validated against a real recorded drone echo, and it will
-      show false "TARGET" flags from LTE's own structure and static
-      multipath, per above. Use it as "does something appear to be
-      changing/moving out there," not as a validated detector -- and say
-      so plainly if you're demoing it to others. The Waterfall tab is the
-      more trustworthy live view; lead with that.
+      not true target range. No known-position reference target has been
+      used to calibrate out cable and system delays yet.
+    - If coherence is low, cancellation is weak and a genuinely weak moving
+      target stays buried no matter what this tab draws. The honest read of
+      a clear screen at coherence 0.3 is "this could not have worked",
+      not "nothing was there".
+    - The Waterfall tab remains the most trustworthy live view. Lead with
+      it when showing this to anyone.
 
 FIELD-TEST QUICK REFERENCE
   - Board: ip:192.168.3.1 over Ethernet, Mac side static 192.168.3.10/24.
   - Throughput ceiling: 10 MSPS across both channels -- this GUI, like the
     CLI, won't let you configure above that.
+  - Run `python3 bring_up.py doctor` before leaving, and again on arrival:
+    it checks interpreter, driver, board, disk and saved session in one go.
+  - Settings found by sweep/gains are saved to captures/session.json and
+    picked up automatically here and by the CLI -- no retyping.
   - exFAT capture drive: /Volumes/linux-gnu, 4 GB max file size -- handled
-    automatically by the diagnostics/CLI capture writer, not yet wired into
-    Live Radar (Live Radar doesn't save raw IQ in this version).
+    by the CLI's `capture` mode, which streams to disk (so an interrupted
+    capture keeps what it got). Live Radar still doesn't save raw IQ.
+  - Keep continuous captures to ~40 s. Two 120 s attempts failed on
+    2026-09-19; every capture at or under 40 s completed.
   - If "import adi" ever fails outside this GUI: see bring_up.py's own
-    startup diagnostic, or README.md in this folder.
+    startup diagnostic, or README.md in this folder. Note that `analyze`
+    and `selftest` need no radio and no conda env.
 """
 
 
@@ -371,21 +430,25 @@ class ConfigTab(ttk.Frame):
 
         self.vars = {}
 
+        self.row_labels = {}
+
         def row(r, key, label, default, width=18):
-            ttk.Label(form, text=label).grid(row=r, column=0, sticky="w", pady=3)
+            lab = ttk.Label(form, text=label)
+            lab.grid(row=r, column=0, sticky="w", pady=3)
             v = tk.StringVar(value=str(default))
             ttk.Entry(form, textvariable=v, width=width).grid(row=r, column=1, sticky="w", pady=3)
             self.vars[key] = v
+            self.row_labels[key] = lab
 
         row(0, "uri", "IIO URI:", cfg.uri, width=28)
         row(1, "sample_rate", "Sample rate (Hz):", cfg.sample_rate)
         row(2, "rf_bandwidth", "RF bandwidth (Hz):", cfg.rf_bandwidth)
         row(3, "lo", "LO (Hz):", cfg.lo)
-        row(4, "gain0", "chan0 gain, reference (dB):", cfg.gain0)
-        row(5, "gain1", "chan1 gain, surveillance (dB):", cfg.gain1)
+        row(4, "gain0", f"chan0 gain, {cfg.roles.label(0)} (dB):", cfg.gain0)
+        row(5, "gain1", f"chan1 gain, {cfg.roles.label(1)} (dB):", cfg.gain1)
         row(6, "buffer_size", "Buffer size (power of 2):", cfg.buffer_size)
 
-        ttk.Label(form, text="All frequency fields are Hz -- e.g. 1842.5 MHz = 1842.5e6",
+        ttk.Label(form, text="All frequency fields are Hz -- e.g. 1827.959 MHz = 1827.959e6",
                   foreground="#555").grid(row=7, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         btn = ttk.Button(self, text="Apply && Test Connection", command=self.on_apply)
@@ -399,6 +462,14 @@ class ConfigTab(ttk.Frame):
         self.log = scrolledtext.ScrolledText(self, height=16, font=("Menlo", 11))
         self.log.pack(fill="both", expand=True, padx=12, pady=(0, 12))
         self.log.configure(state="disabled")
+
+    def relabel_gain_rows(self):
+        """Re-label the gain rows after calibration establishes the roles."""
+        roles = self.app.cfg.roles
+        for chan, key in ((0, "gain0"), (1, "gain1")):
+            lab = self.row_labels.get(key)
+            if lab is not None:
+                lab.configure(text=f"chan{chan} gain, {roles.label(chan)} (dB):")
 
     def _write_log(self, text):
         self.log.configure(state="normal")
@@ -432,7 +503,8 @@ class ConfigTab(ttk.Frame):
 
         def task():
             sdr = bu.open_sdr(cfg.uri, cfg.buffer_size)
-            applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, cfg.lo, cfg.gain0, cfg.gain1)
+            applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, cfg.lo,
+                                      cfg.gain0, cfg.gain1, roles=cfg.roles)
             del sdr
             return applied
 
@@ -477,7 +549,12 @@ class DiagPanelBase(ttk.Frame):
         self.run_btn = ttk.Button(run_row, text=f"Run {self.MODE_NAME}", command=self.on_run)
         self.run_btn.pack(side="left")
         self.status_var = tk.StringVar(value="Idle.")
-        ttk.Label(run_row, textvariable=self.status_var, font=("Menlo", 12, "bold")).pack(side="left", padx=12)
+        # Kept as an attribute so compute()'s returned colour can actually be
+        # applied -- it was being unpacked and dropped, so a FAIL looked
+        # exactly like a PASS at a glance.
+        self.status_label = tk.Label(run_row, textvariable=self.status_var,
+                                      font=("Menlo", 12, "bold"))
+        self.status_label.pack(side="left", padx=12)
 
         body = ttk.Frame(self)
         body.pack(fill="both", expand=True)
@@ -529,12 +606,14 @@ class DiagPanelBase(ttk.Frame):
             self.run_btn.configure(state="normal")
             log_text, status_text, color = result
             self.status_var.set(status_text)
+            self.status_label.configure(fg=color or "black")
             self._write_log(log_text)
             self.canvas.draw_idle()
 
         def on_error(e):
             self.run_btn.configure(state="normal")
             self.status_var.set("FAILED")
+            self.status_label.configure(fg="#b00020")
             self._write_log(str(e))
 
         run_async(self.app, self.app.hw_busy, self.MODE_NAME, task, on_success, on_error)
@@ -569,50 +648,17 @@ class SweepPanel(DiagPanelBase):
 
     def compute(self, cfg, p):
         sdr = bu.open_sdr(cfg.uri, cfg.buffer_size)
-        applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, p["lo_start"], cfg.gain0, cfg.gain1)
+        applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, p["lo_start"],
+                                  cfg.gain0, cfg.gain1, roles=cfg.roles)
         fs = applied["sample_rate_hz"]
-        steps = np.arange(p["lo_start"], p["lo_stop"] + 1, p["step"])
-        nperseg = min(1024, p["n_samples"])
-
-        composite_freqs, composite_db = [], []
-        for lo in steps:
-            sdr.rx_lo = int(lo)
-            actual_lo = sdr.rx_lo
-            time.sleep(0.05)
-            _ = sdr.rx()
-            ch0, ch1 = bu.capture_samples(sdr, p["n_samples"])
-            chan = ch0 if p["channel"] == 0 else ch1
-            f, pxx = signal.welch(chan, fs=fs, nperseg=nperseg, return_onesided=False, scaling="spectrum")
-            f = np.fft.fftshift(f)
-            pxx = np.fft.fftshift(pxx)
-            pxx_dbfs = 10 * np.log10(pxx / (bu.FULL_SCALE ** 2) + 1e-20)
-            rf_freqs = actual_lo + f
-            half_step = p["step"] / 2
-            mask = np.abs(rf_freqs - actual_lo) <= half_step
-            composite_freqs.append(rf_freqs[mask])
-            composite_db.append(pxx_dbfs[mask])
+        # Shared with the CLI and the calibration wizard -- see bu.sweep_band.
+        freqs, powers, candidates, noise_floor = bu.sweep_band(
+            sdr, fs, p["lo_start"], p["lo_stop"], p["step"], p["n_samples"],
+            threshold_db=p["threshold_db"], min_width_mhz=p["min_width_mhz"],
+            channel=p["channel"],
+        )
         del sdr
-
-        freqs = np.concatenate(composite_freqs)
-        powers = np.concatenate(composite_db)
-        order = np.argsort(freqs)
-        freqs, powers = freqs[order], powers[order]
-
-        noise_floor = float(np.median(powers))
         thresh = noise_floor + p["threshold_db"]
-        above = powers > thresh
-        idx = np.where(above)[0]
-        runs = np.split(idx, np.where(np.diff(idx) > 1)[0] + 1) if len(idx) else []
-
-        candidates = []
-        for run in runs:
-            start, end = run[0], run[-1]
-            width_hz = freqs[end] - freqs[start]
-            if width_hz < p["min_width_mhz"] * 1e6:
-                continue
-            center = 0.5 * (freqs[start] + freqs[end])
-            candidates.append((float(center), float(width_hz), float(powers[run].max())))
-        candidates.sort(key=lambda c: -c[2])
 
         self.fig.clear()
         ax = self.fig.add_subplot(111)
@@ -654,16 +700,18 @@ class GainsPanel(DiagPanelBase):
     MODE_NAME = "gains"
 
     def build_params(self, p):
-        self.param_row(p, 0, "lo", "LO (Hz):", 1842.5e6)
+        self.param_row(p, 0, "lo", "LO (Hz):", self.app.cfg.lo)
 
     def read_params(self):
         return dict(lo=parse_hz(self.param_vars["lo"].get(), "lo"))
 
     def compute(self, cfg, p):
         sdr = bu.open_sdr(cfg.uri, cfg.buffer_size)
-        applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, p["lo"], cfg.gain0, cfg.gain1)
+        applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, p["lo"],
+                                  cfg.gain0, cfg.gain1, roles=cfg.roles)
         ch0, ch1 = bu.capture_samples(sdr, cfg.buffer_size)
         del sdr
+        roles = cfg.roles
 
         def stats(chan, requested_gain_db):
             rails = np.concatenate([chan.real, chan.imag])
@@ -680,7 +728,7 @@ class GainsPanel(DiagPanelBase):
 
         self.fig.clear()
         axes = self.fig.subplots(1, 2, sharey=True)
-        for ax, chan, name in zip(axes, (ch0, ch1), ("chan0 (ref)", "chan1 (surv)")):
+        for ax, chan, name in zip(axes, (ch0, ch1), (f"chan0 ({roles.label(0)})", f"chan1 ({roles.label(1)})")):
             ax.hist(chan.real, bins=100, alpha=0.6, label="I")
             ax.hist(chan.imag, bins=100, alpha=0.6, label="Q")
             ax.axvline(bu.FULL_SCALE, color="red", ls="--", lw=0.8)
@@ -690,7 +738,7 @@ class GainsPanel(DiagPanelBase):
         self.fig.tight_layout()
 
         lines = []
-        for name, r in (("chan0 (reference)", r0), ("chan1 (surveillance)", r1)):
+        for name, r in ((f"chan0 ({roles.label(0)})", r0), (f"chan1 ({roles.label(1)})", r1)):
             lines.append(f"{name}:")
             lines.append(f"  peak      {r['peak']:.0f} cts ({r['peak_dbfs']:+.1f} dBFS)")
             lines.append(f"  rms       {r['rms']:.1f} cts")
@@ -704,8 +752,24 @@ class GainsPanel(DiagPanelBase):
         with open(os.path.join(outdir, "gains_results.json"), "w") as f:
             json.dump({"config": applied, "chan0": r0, "chan1": r1}, f, indent=2)
 
-        status = f"chan0 {r0['peak_dbfs']:+.1f} dBFS, chan1 {r1['peak_dbfs']:+.1f} dBFS"
-        return "\n".join(lines), status, None
+        # Clipping is not cosmetic: it is a hard nonlinearity that fabricates
+        # correlation between the channels, which is the exact quantity every
+        # downstream check measures. On 2026-09-19 chan1 clipped 15.7% of
+        # samples at the default gain before anyone read the histogram.
+        clipping = [n for n, r in ((f"chan0 ({roles.label(0)})", r0),
+                                   (f"chan1 ({roles.label(1)})", r1)) if r["clip_pct"] > 0]
+        if clipping:
+            lines.insert(0, f"*** CLIPPING on {', '.join(clipping)} -- fix before anything else.")
+            lines.insert(1, f"    try --gain0 {r0['recommended_gain_db']:.1f} "
+                            f"--gain1 {r1['recommended_gain_db']:.1f}")
+            lines.insert(2, "")
+            status = f"CLIPPING: {', '.join(clipping)}"
+            colour = "#b00020"
+        else:
+            status = f"chan0 {r0['peak_dbfs']:+.1f} dBFS, chan1 {r1['peak_dbfs']:+.1f} dBFS"
+            in_window = all(-6.5 <= r["peak_dbfs"] <= -2.5 for r in (r0, r1))
+            colour = "#0a7a2f" if in_window else "#a86414"
+        return "\n".join(lines), status, colour
 
 
 class MappingPanel(DiagPanelBase):
@@ -717,7 +781,7 @@ class MappingPanel(DiagPanelBase):
         self._load_history()
 
     def build_params(self, p):
-        self.param_row(p, 0, "lo", "LO (Hz):", 1842.5e6, width=16)
+        self.param_row(p, 0, "lo", "LO (Hz):", self.app.cfg.lo, width=16)
         self.param_row(p, 1, "label", "Label:", "baseline", width=16)
 
     def read_params(self):
@@ -738,7 +802,8 @@ class MappingPanel(DiagPanelBase):
 
     def compute(self, cfg, p):
         sdr = bu.open_sdr(cfg.uri, cfg.buffer_size)
-        applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, p["lo"], cfg.gain0, cfg.gain1)
+        applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, p["lo"],
+                                  cfg.gain0, cfg.gain1, roles=cfg.roles)
         ch0, ch1 = bu.capture_samples(sdr, cfg.buffer_size)
         del sdr
 
@@ -786,7 +851,7 @@ class CoherencePanel(DiagPanelBase):
     MODE_NAME = "coherence"
 
     def build_params(self, p):
-        self.param_row(p, 0, "lo", "LO (Hz):", 1842.5e6)
+        self.param_row(p, 0, "lo", "LO (Hz):", self.app.cfg.lo)
         self.param_row(p, 1, "duration", "Duration (s):", 1.0)
         self.param_row(p, 2, "block_size", "Block size:", 4096)
         self.param_row(p, 3, "drift_threshold", "Drift threshold (deg/s):", 1.0)
@@ -804,7 +869,8 @@ class CoherencePanel(DiagPanelBase):
 
     def compute(self, cfg, p):
         sdr = bu.open_sdr(cfg.uri, cfg.buffer_size)
-        applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, p["lo"], cfg.gain0, cfg.gain1)
+        applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, p["lo"],
+                                  cfg.gain0, cfg.gain1, roles=cfg.roles)
         fs = applied["sample_rate_hz"]
         n_samples = int(round(p["duration"] * fs))
         ch0, ch1 = bu.capture_samples(sdr, n_samples)
@@ -874,6 +940,16 @@ class CoherencePanel(DiagPanelBase):
         ax.legend(fontsize=8)
         self.fig.tight_layout()
 
+        # The OTHER gate. Phase coherence says the two RX chains share a clock,
+        # which they always will on one AD9361 -- it passed all day on
+        # 2026-09-19 while every moving-target trial came back empty. What
+        # decides whether cancellation can work is inter-channel coherence at
+        # the direct-path lag. Both are reported, and a phase PASS with a
+        # coherence NO-GO is called out rather than shown as a clean pass.
+        ref, surv = cfg.roles.split(ch0, ch1)
+        coh = dsp.coherence(ref, surv, fs=fs)
+        go, headline, detail = dsp.coherence_verdict(coh.value)
+
         lines = [
             f"xcorr peak lag:   {peak_lag} samples",
             f"xcorr peak |r|:   {peak_mag:.4f}",
@@ -881,9 +957,22 @@ class CoherencePanel(DiagPanelBase):
             f"phase residual:   {residual_std_deg:.3f} deg  (threshold {p['std_threshold']:.2f})",
             f"mean offset:      {mean_offset_deg:+.2f} deg (fixed, calibrates out)",
             "",
+            f"inter-channel coherence: {coh.value:.3f} at lag {coh.lag:+d}",
+            f"expected cancellation:   ~{dsp.expected_cancellation_db(coh.value):.1f} dB",
+            f"coherence verdict:       {headline}",
+            "",
         ]
-        if verdict:
-            lines.append("VERDICT: PASS -- channels are phase-coherent.")
+        if coh.inflated_by_self_structure:
+            lines.append(f"note: stronger ridge {coh.outside_value:.3f} at lag {coh.outside_lag:+d} "
+                         "-- illuminator self-structure, not coherence")
+            lines.append("")
+        if verdict and not go:
+            lines.append("VERDICT: HARDWARE PASS, but NO-GO for a moving-target search.")
+            lines.append("  The receiver is coherent; the two antennas are not correlated")
+            lines.append("  enough for cancellation to open a margin. Re-aim the reference")
+            lines.append("  antenna and watch the meter on the Live Radar tab.")
+        elif verdict:
+            lines.append("VERDICT: PASS -- channels are phase-coherent, coherence is workable.")
         else:
             lines.append("VERDICT: FAIL")
             if not drift_ok:
@@ -895,13 +984,764 @@ class CoherencePanel(DiagPanelBase):
         self.fig.savefig(os.path.join(outdir, "coherence.png"), dpi=150)
         with open(os.path.join(outdir, "coherence_results.json"), "w") as f:
             json.dump({
-                "config": applied, "xcorr_peak_lag_samples": peak_lag, "xcorr_peak_magnitude": peak_mag,
+                "config": applied, "channel_roles": cfg.roles.to_dict(),
+                "xcorr_peak_lag_samples": peak_lag, "xcorr_peak_magnitude": peak_mag,
                 "drift_deg_per_s": drift_deg_s, "residual_std_deg": residual_std_deg,
+                "inter_channel_coherence": coh.value, "coherence_verdict": headline,
+                "coherence_go": bool(go),
                 "verdict": "PASS" if verdict else "FAIL",
             }, f, indent=2)
 
-        status = "PASS" if verdict else "FAIL"
-        return "\n".join(lines), status, ("#0a7a2f" if verdict else "#b00020")
+        if not verdict:
+            status, colour = "FAIL", "#b00020"
+        elif not go:
+            status, colour = f"PASS / {headline}", "#a86414"
+        else:
+            status, colour = "PASS", "#0a7a2f"
+        return "\n".join(lines), status, colour
+
+
+# =============================================================================
+# Calibration tab -- guided, mostly-automatic bring-up
+# =============================================================================
+#
+# The run order in the README is correct and nobody wants to follow it from a
+# phone screen in a field. This runs it: every measurement is automatic, and
+# the wizard stops only where something physical has to happen -- point the
+# antennas, pull a cable, turn the surveillance antenna away -- shows what to
+# do, and waits for a button. At the end it applies what it found.
+#
+# Written as a background thread running the sequence as ordinary linear code,
+# with ask() blocking on a threading.Event until the UI reports a click. The
+# alternative -- a callback state machine -- would scatter the procedure across
+# a dozen handlers, and the whole value here is that the procedure reads top to
+# bottom in the order you actually perform it.
+# =============================================================================
+
+CALIBRATION_STEPS = [
+    ("connect",   "Connect to the board"),
+    ("sweep",     "Find the strongest illuminator"),
+    ("gains",     "Auto-tune per-channel gain"),
+    ("mapping",   "Identify which channel is which antenna"),
+    ("phase",     "Hardware coherence (calibration geometry)"),
+    ("operate",   "Operating geometry + reference aiming"),
+    ("selfamb",   "Characterise the illuminator"),
+    ("apply",     "Apply and save settings"),
+]
+
+# AD9361 manual RX gain range. Clamped so an auto-tune iteration can't drive
+# the hardware to a value the driver rejects mid-calibration.
+GAIN_MIN_DB, GAIN_MAX_DB = 0.0, 70.0
+
+
+class CalibrationAborted(Exception):
+    """Raised inside the worker when the user aborts; unwinds the sequence."""
+
+
+class CalibrationWorker(threading.Thread):
+    def __init__(self, cfg, ui_q, stop_event):
+        super().__init__(daemon=True)
+        self.cfg = cfg
+        self.ui_q = ui_q
+        self.stop_event = stop_event
+        self._answered = threading.Event()
+        self._choice = None
+        self.sdr = None
+        self.results = {}
+
+    # ---- messaging -------------------------------------------------------
+    def _emit(self, kind, **payload):
+        self.ui_q.put((kind, payload))
+
+    def log(self, text):
+        self._emit("log", text=text)
+
+    def step(self, key, status, detail=""):
+        self._emit("step", key=key, status=status, detail=detail)
+
+    def live(self, text):
+        self._emit("live", text=text)
+
+    def ask(self, text, buttons=("DONE",), title="Do this, then click:"):
+        """Block until the user clicks one of `buttons`. Returns the label."""
+        self._choice = None
+        self._answered.clear()
+        self._emit("prompt", text=text, buttons=list(buttons), title=title)
+        while not self._answered.wait(0.1):
+            if self.stop_event.is_set():
+                raise CalibrationAborted()
+        self._emit("prompt_clear")
+        if self._choice == "ABORT":
+            raise CalibrationAborted()
+        return self._choice
+
+    def answer(self, choice):
+        """Called from the UI thread when a prompt button is clicked."""
+        self._choice = choice
+        self._answered.set()
+
+    def arm(self, text, buttons, title="When you're happy, click:"):
+        """Non-blocking prompt, for steps that keep measuring while it's up."""
+        self._choice = None
+        self._answered.clear()
+        self._emit("prompt", text=text, buttons=list(buttons), title=title)
+
+    def armed_answer(self):
+        if not self._answered.is_set():
+            return None
+        self._emit("prompt_clear")
+        if self._choice == "ABORT":
+            raise CalibrationAborted()
+        return self._choice
+
+    def _check_abort(self):
+        if self.stop_event.is_set():
+            raise CalibrationAborted()
+
+    # ---- hardware helpers ------------------------------------------------
+    def _set_gains(self, g0, g1):
+        g0 = float(np.clip(g0, GAIN_MIN_DB, GAIN_MAX_DB))
+        g1 = float(np.clip(g1, GAIN_MIN_DB, GAIN_MAX_DB))
+        self.sdr.rx_hardwaregain_chan0 = g0
+        self.sdr.rx_hardwaregain_chan1 = g1
+        return self.sdr.rx_hardwaregain_chan0, self.sdr.rx_hardwaregain_chan1
+
+    @staticmethod
+    def _channel_stats(chan):
+        rails = np.concatenate([chan.real, chan.imag])
+        peak = float(np.max(np.abs(rails)))
+        clip_pct = float(np.mean(np.abs(rails) >= 0.99 * bu.FULL_SCALE) * 100)
+        peak_dbfs = 20 * np.log10(max(peak, 1.0) / bu.FULL_SCALE)
+        rms = float(np.sqrt(np.mean(np.abs(chan) ** 2)))
+        return peak_dbfs, clip_pct, rms
+
+    def _rms_dbfs(self, n=None):
+        ch0, ch1 = bu.capture_samples(self.sdr, n or self.cfg.buffer_size)
+        r0 = float(np.sqrt(np.mean(np.abs(ch0) ** 2)))
+        r1 = float(np.sqrt(np.mean(np.abs(ch1) ** 2)))
+        return (20 * np.log10(max(r0, 1e-9) / bu.FULL_SCALE),
+                20 * np.log10(max(r1, 1e-9) / bu.FULL_SCALE))
+
+    # ---- the sequence ----------------------------------------------------
+    def run(self):
+        try:
+            self._sequence()
+            self._emit("done", results=self.results)
+        except CalibrationAborted:
+            self.log("\nCalibration aborted. Nothing was saved.")
+            self._emit("aborted")
+        except Exception as e:  # noqa: BLE001 -- surface anything as a clean failure
+            self.log(f"\nFAILED: {type(e).__name__}: {e}")
+            self._emit("failed", error=str(e))
+        finally:
+            self.sdr = None
+            self._emit("finished")
+
+    def _sequence(self):
+        self._step_connect()
+        fs = self.results["sample_rate_hz"]
+        self._step_sweep(fs)
+        self._step_gains()
+        self._step_mapping()
+        roles = self.results["roles"]
+        self._step_phase(fs, roles)
+        self._step_operating(fs, roles)
+        self._step_selfamb(fs, roles)
+        self._step_apply()
+
+    # -- 1. connect ---------------------------------------------------------
+    def _step_connect(self):
+        self.step("connect", "running")
+        self.ask(
+            "Before we begin, check all of this:\n\n"
+            "   1.  Board powered on, Ethernet cable to the laptop.\n"
+            "   2.  BOTH antennas connected, and finger-tight.\n"
+            "        A loose SMA reads as 'weak signal', not as an error,\n"
+            "        and will waste your time two steps from now.\n"
+            "   3.  BOTH antennas pointed at the illuminator (the cell tower).\n\n"
+            "The first few steps need both antennas seeing the tower. You'll be\n"
+            "asked to move them later.",
+            buttons=("DONE", "ABORT"), title="Set up, then click:")
+        self.log(f"Opening {self.cfg.uri} ...")
+        self.sdr = bu.open_sdr(self.cfg.uri, self.cfg.buffer_size)
+        applied = bu.configure_rx(self.sdr, self.cfg.sample_rate, self.cfg.rf_bandwidth,
+                                  self.cfg.lo, self.cfg.gain0, self.cfg.gain1,
+                                  roles=self.cfg.roles)
+        self.results["sample_rate_hz"] = applied["sample_rate_hz"]
+        self.results["rf_bandwidth_hz"] = applied["rf_bandwidth_hz"]
+        self.log(f"Connected. {applied['sample_rate_hz']/1e6:.3f} MSPS, "
+                 f"both channels in manual gain mode.")
+        self.step("connect", "done", f"{applied['sample_rate_hz']/1e6:.2f} MSPS")
+
+    # -- 2. sweep -----------------------------------------------------------
+    def _step_sweep(self, fs):
+        # Retries loop rather than recurse: a step the user can retry from a
+        # prompt has no bound on how many times they'll click it, and recursing
+        # once per attempt grows the stack for no reason.
+        while True:
+            self.step("sweep", "running")
+            self.log("\nSweeping 1805-1880 MHz for LTE downlink carriers ...")
+
+            def progress(i, n, lo_hz, peak_db, _median):
+                self.live(f"sweeping  {i}/{n}   LO {lo_hz/1e6:7.1f} MHz   "
+                          f"peak {peak_db:6.1f} dBFS")
+
+            _f, _p, candidates, noise_floor = bu.sweep_band(
+                self.sdr, fs, 1805e6, 1880e6, 5e6, 65536,
+                progress=progress, should_stop=self.stop_event.is_set)
+            self._check_abort()
+            self.live("")
+            if candidates:
+                break
+
+            self.step("sweep", "failed", "no carrier found")
+            self.ask(
+                "No carrier found above the noise floor anywhere in 1805-1880 MHz.\n\n"
+                "Almost always this means an antenna isn't actually connected, or\n"
+                "you're somewhere with no LTE coverage in band 3.\n\n"
+                "Check the antenna connections and try the sweep again.",
+                buttons=("RETRY", "ABORT"), title="Nothing found:")
+
+        best = candidates[0]
+        self.results["lo"] = best[0]
+        self.log(f"Found {len(candidates)} candidate(s). Strongest: "
+                 f"{best[0]/1e6:.3f} MHz, {best[1]/1e6:.1f} MHz wide, "
+                 f"{best[2]-noise_floor:.1f} dB above the noise floor "
+                 f"({bu.classify_carrier_width(best[1])}).")
+        for c, w, p in candidates[1:4]:
+            self.log(f"    also: {c/1e6:9.3f} MHz  {w/1e6:4.1f} MHz  "
+                     f"{p-noise_floor:.1f} dB above floor")
+        self.sdr.rx_lo = int(best[0])
+        self.log(f"Tuned to {self.sdr.rx_lo/1e6:.3f} MHz.")
+        self.step("sweep", "done", f"{best[0]/1e6:.3f} MHz")
+
+    # -- 3. gains -----------------------------------------------------------
+    def _step_gains(self):
+        """Iterate to the -6..-3 dBFS window instead of making the user re-run.
+
+        The manual loop is: run gains, read two recommendations, retype them,
+        run again. That is the same arithmetic every time, so it is done here.
+        """
+        while True:
+            self.step("gains", "running")
+            self.log("\nAuto-tuning gain on both channels (target peak -6..-3 dBFS, no clipping)...")
+            g0, g1 = self.cfg.gain0, self.cfg.gain1
+            settled = False
+
+            for attempt in range(1, 9):
+                self._check_abort()
+                g0, g1 = self._set_gains(g0, g1)
+                ch0, ch1 = bu.capture_samples(self.sdr, self.cfg.buffer_size)
+                s0 = self._channel_stats(ch0)
+                s1 = self._channel_stats(ch1)
+                self.live(f"attempt {attempt}:  chan0 {g0:5.1f} dB -> {s0[0]:+6.1f} dBFS "
+                          f"({s0[1]:.2f}% clip)   chan1 {g1:5.1f} dB -> {s1[0]:+6.1f} dBFS "
+                          f"({s1[1]:.2f}% clip)")
+
+                ok = all(-6.5 <= s[0] <= -2.5 and s[1] == 0 for s in (s0, s1))
+                if ok:
+                    settled = True
+                    break
+
+                new = []
+                for g, (peak_dbfs, clip_pct, _rms) in ((g0, s0), (g1, s1)):
+                    if clip_pct > 0:
+                        # Peak reads ~0 dBFS when clipped, so the usual correction
+                        # under-shoots badly: 15.7% clipping on 2026-09-19 would
+                        # have asked for only -4.5 dB. Back off decisively instead.
+                        new.append(g - max(6.0, 2.0 * clip_pct))
+                    else:
+                        new.append(g + (-4.5 - peak_dbfs))
+                g0, g1 = new
+
+            self.live("")
+            g0, g1 = self._set_gains(g0, g1)
+            self.results["gain0"], self.results["gain1"] = g0, g1
+            ch0, ch1 = bu.capture_samples(self.sdr, self.cfg.buffer_size)
+            s0, s1 = self._channel_stats(ch0), self._channel_stats(ch1)
+            self.log(f"chan0: {g0:.1f} dB -> peak {s0[0]:+.1f} dBFS, {s0[1]:.2f}% clipping")
+            self.log(f"chan1: {g1:.1f} dB -> peak {s1[0]:+.1f} dBFS, {s1[1]:.2f}% clipping")
+
+            if settled:
+                self.step("gains", "done", f"{g0:.1f} / {g1:.1f} dB")
+                return
+            at_rail = any(g in (GAIN_MIN_DB, GAIN_MAX_DB) for g in (g0, g1))
+            self.step("gains", "warn", f"{g0:.1f} / {g1:.1f} dB, not settled")
+            msg = ("Gain didn't settle into the -6..-3 dBFS window after 8 attempts.\n\n"
+                   f"   chan0  {g0:5.1f} dB -> peak {s0[0]:+.1f} dBFS, {s0[1]:.2f}% clipping\n"
+                   f"   chan1  {g1:5.1f} dB -> peak {s1[0]:+.1f} dBFS, {s1[1]:.2f}% clipping\n\n")
+            if at_rail:
+                msg += ("One channel is at the end of its gain range. If it's pinned low, the\n"
+                        "signal is very strong -- consider an attenuator. If pinned high, that\n"
+                        "antenna may not be connected.\n\n")
+            msg += ("You can continue -- but if a channel is CLIPPING, don't. Clipping\n"
+                    "fabricates correlation between the channels, which is the exact thing\n"
+                    "every check after this one measures.")
+            if self.ask(msg, buttons=("CONTINUE ANYWAY", "RETRY", "ABORT"),
+                        title="Gain didn't settle:") == "RETRY":
+                continue
+            return
+
+    # -- 4. mapping ---------------------------------------------------------
+    def _step_mapping(self):
+        """Measure which logical channel carries which antenna, and save it.
+
+        This is the step whose manual version went wrong on this rig: the tool's
+        labels said one thing, the cable said another, and nothing wrote the
+        answer down. Here it is measured, concluded, and stored.
+        """
+        while True:
+            self.step("mapping", "running")
+            self.log("\nChannel mapping: measuring baseline with both antennas connected ...")
+            base0, base1 = self._rms_dbfs()
+            self.log(f"    baseline   chan0 {base0:+6.1f} dBFS   chan1 {base1:+6.1f} dBFS")
+
+            self.ask(
+                "Now DISCONNECT THE REFERENCE ANTENNA from the board.\n\n"
+                "   *  The reference antenna is the one aimed at the tower.\n"
+                "   *  Unscrew it at the board end. Leave the other one connected.\n"
+                "   *  Don't move either antenna's aim while you do this.\n\n"
+                "This tells the software which SMA port is which logical channel --\n"
+                "a thing that is genuinely not guessable, and that everything\n"
+                "downstream depends on getting right.",
+                buttons=("DONE", "ABORT"), title="Unplug the reference antenna, then click:")
+
+            off0, off1 = self._rms_dbfs()
+            d0, d1 = off0 - base0, off1 - base1
+            self.log(f"    unplugged  chan0 {off0:+6.1f} dBFS ({d0:+.1f})   "
+                     f"chan1 {off1:+6.1f} dBFS ({d1:+.1f})")
+
+            dropped = 0 if d0 < d1 else 1
+            margin = abs(d0 - d1)
+            if margin < 6.0:
+                self.step("mapping", "failed", f"inconclusive ({margin:.1f} dB)")
+                choice = self.ask(
+                    f"Inconclusive: the two channels moved within {margin:.1f} dB of each other.\n\n"
+                    f"   chan0 {d0:+.1f} dB      chan1 {d1:+.1f} dB\n\n"
+                    "A real disconnect drops one channel by tens of dB (35 dB on this rig).\n"
+                    "Most likely the antenna wasn't fully unscrewed, or it was already loose.\n\n"
+                    "Reconnect it, check both are finger-tight, and retry.",
+                    buttons=("RETRY", "ABORT"), title="Couldn't tell the channels apart:")
+                if choice == "RETRY":
+                    continue
+                raise CalibrationAborted()
+
+            roles = dsp.ChannelRoles(
+                ref_chan=dropped, surv_chan=1 - dropped,
+                source=f"guided calibration, {datetime.date.today().isoformat()}")
+            self.results["roles"] = roles
+            self.log(f"    -> chan{dropped} dropped {min(d0, d1):+.1f} dB: that is the REFERENCE.")
+            self.log(f"    {roles.describe()}")
+            if (roles.ref_chan, roles.surv_chan) != (self.cfg.roles.ref_chan, self.cfg.roles.surv_chan):
+                self.log("    NOTE: this differs from the mapping currently configured. "
+                         "The measurement wins -- it is the physical wiring.")
+
+            self.ask(
+                "RECONNECT the reference antenna now.\n\n"
+                "Screw it back on finger-tight, and put it back on the same aim it had.\n\n"
+                "I'll verify it's really back before continuing.",
+                buttons=("DONE", "ABORT"), title="Plug it back in, then click:")
+
+            back0, back1 = self._rms_dbfs()
+            recovered = (back0 if dropped == 0 else back1) - (off0 if dropped == 0 else off1)
+            if recovered < margin * 0.5:
+                self.step("mapping", "warn", "reconnect not detected")
+                self.ask(
+                    f"chan{dropped} only came back up by {recovered:+.1f} dB -- I expected around "
+                    f"{margin:.1f} dB.\n\n"
+                    "The antenna may not be fully screwed on. That reads as 'weak signal'\n"
+                    "rather than as an error, and it will quietly ruin every measurement\n"
+                    "from here on.\n\n"
+                    "Check it, then continue.",
+                    buttons=("DONE", "ABORT"), title="Reconnection looks incomplete:")
+            else:
+                self.log(f"    reconnected: chan{dropped} recovered {recovered:+.1f} dB.")
+            self.step("mapping", "done", roles.describe().split("(")[0].strip())
+            return          # without this, success falls through and re-runs the step
+
+    # -- 5. phase coherence, calibration geometry ---------------------------
+    def _step_phase(self, fs, roles):
+        while True:
+            self.step("phase", "running")
+            self.ask(
+                "Point BOTH antennas at the tower, side by side.\n\n"
+                "This is the 'calibration geometry' check -- with both antennas seeing\n"
+                "the same thing, the two receive chains should agree almost perfectly.\n"
+                "It tests the RECEIVER, not your antenna placement, so it wants the\n"
+                "easiest possible geometry.\n\n"
+                "If this fails, something is wrong with the hardware and nothing\n"
+                "further is worth doing.",
+                buttons=("DONE", "ABORT"), title="Aim both at the tower, then click:")
+
+            self.log("\nCapturing 1.0 s for the phase-coherence check ...")
+            ch0, ch1 = bu.capture_samples(self.sdr, int(fs))
+            ref, surv = roles.split(ch0, ch1)
+
+            block = 4096
+            n_blocks = len(ch0) // block
+            cross = np.mean(ch0[:n_blocks * block].reshape(n_blocks, block) *
+                            np.conj(ch1[:n_blocks * block].reshape(n_blocks, block)), axis=1)
+            block_mag = np.abs(cross)
+            confident = block_mag >= 0.4 * np.median(block_mag)
+            t = (np.arange(n_blocks) + 0.5) * block / fs
+            if confident.sum() < 4:
+                self.step("phase", "failed", "SNR too low")
+                raise RuntimeError(
+                    "Too few blocks had a confident phase estimate -- SNR is too low on one "
+                    "or both channels for this check to mean anything. Re-run calibration; "
+                    "if it repeats, one antenna is probably not receiving.")
+            unwrapped = np.unwrap(np.angle(cross))[confident]
+            slope, intercept = np.polyfit(t[confident], unwrapped, 1)
+            drift = float(np.degrees(slope))
+            resid = float(np.degrees(np.std(unwrapped - (slope * t[confident] + intercept))))
+
+            coh = dsp.coherence(ref, surv, fs=fs)
+            self.results["calibration_coherence"] = coh.value
+            self.results["drift_deg_s"] = drift
+            self.results["residual_deg"] = resid
+            self.log(f"    drift {drift:+.4f} deg/s (limit 1.0), residual {resid:.2f} deg (limit 5.0)")
+            self.log(f"    inter-channel coherence in this geometry: {coh.value:.3f}")
+
+            if abs(drift) < 1.0 and resid < 5.0:
+                self.step("phase", "done", f"{drift:+.3f} deg/s, {resid:.1f} deg")
+                self.log("    PASS -- the two RX chains share one LO and one sample clock.")
+                return
+
+            self.step("phase", "failed", f"{drift:+.3f} deg/s, {resid:.1f} deg")
+            detail = []
+            if abs(drift) >= 1.0:
+                detail.append(f"   *  Linear drift {drift:+.3f} deg/s exceeds 1.0.\n"
+                              "      This should be impossible on a single AD9361 sharing one\n"
+                              "      LO. Suspect a driver problem or an accidental second\n"
+                              "      context -- not an antenna problem.")
+            if resid >= 5.0:
+                detail.append(f"   *  Phase wander {resid:.2f} deg exceeds 5.0.\n"
+                              "      Usually low SNR on one channel. Check that antenna is\n"
+                              "      connected and aimed at the tower.")
+            choice = self.ask(
+                "Hardware coherence FAILED.\n\n" + "\n".join(detail) +
+                "\n\nThis is a receiver-level problem. Continuing will produce numbers,\n"
+                "but they won't mean anything.",
+                buttons=("RETRY", "CONTINUE ANYWAY", "ABORT"), title="Hardware check failed:")
+            if choice == "RETRY":
+                continue
+            return
+
+    # -- 6. operating geometry + live reference aiming ----------------------
+    def _step_operating(self, fs, roles):
+        self.step("operate", "running")
+        self.ask(
+            "Now set up your REAL geometry:\n\n"
+            "   *  Turn the SURVEILLANCE antenna away from the tower, to point at\n"
+            "      whatever you actually want to watch.\n"
+            "   *  Leave the REFERENCE antenna aimed at the tower.\n\n"
+            "Coherence will drop when you do this. That is expected and normal --\n"
+            "the two antennas now see different things, which is the entire point.\n"
+            "The next screen lets you aim the reference antenna for the best\n"
+            "coherence you can get in this real geometry.",
+            buttons=("DONE", "ABORT"), title="Turn the surveillance antenna away, then click:")
+
+        n = 400_000            # 40 ms per reading -- responsive enough to aim against
+        self.log("\nLive coherence. Aim the REFERENCE antenna for the highest number "
+                 "you can reach.")
+        self.arm(
+            "Aim the REFERENCE antenna at the tower for the highest coherence you can get.\n\n"
+            "This is the single highest-leverage thing in the whole setup: clutter\n"
+            "cancellation tracks this number almost exactly.\n\n"
+            "   below 0.5   nothing will work -- a moving-target search from here\n"
+            "               reproduces the 2026-09-19 null result\n"
+            "   0.5 - 0.7   a stationary target at short range will work\n"
+            "   0.7 - 0.8   the target for a good reference antenna\n\n"
+            "Move it slowly and watch the reading. Clear line of sight to the tower\n"
+            "matters more than anything else. Click FINISH when it stops improving.",
+            buttons=("FINISH AIMING", "ABORT"), title="Aim for maximum coherence:")
+
+        best, readings = 0.0, []
+        while True:
+            self._check_abort()
+            ans = self.armed_answer()
+            if ans is not None:
+                break
+            ch0, ch1 = bu.capture_samples(self.sdr, n)
+            ref, surv = roles.split(ch0, ch1)
+            coh = dsp.coherence(ref, surv, fs=fs)
+            readings.append(coh.value)
+            best = max(best, coh.value)
+            _go, headline, _d = dsp.coherence_verdict(coh.value)
+            bar_n = int(round(coh.value * 44))
+            bar = ("#" * bar_n + "." * (44 - bar_n))
+            gate = int(round(dsp.COHERENCE_GO_NOGO * 44))
+            bar = bar[:gate] + "|" + bar[gate + 1:]
+            extra = ""
+            if coh.inflated_by_self_structure:
+                extra = (f"   (ignoring a {coh.outside_value:.2f} ridge at lag "
+                         f"{coh.outside_lag:+d} -- that's the illuminator, not coherence)")
+            self.live(f"coherence {coh.value:.3f}   best {best:.3f}   {headline:<9}\n"
+                      f"{bar}\nexpected cancellation ~"
+                      f"{dsp.expected_cancellation_db(coh.value):.1f} dB{extra}")
+
+        self.live("")
+        final = float(np.median(readings[-10:])) if readings else 0.0
+        self.results["operating_coherence"] = final
+        self.results["best_coherence"] = best
+        go, headline, detail = dsp.coherence_verdict(final)
+        self.log(f"    settled at {final:.3f} (best seen {best:.3f}) -- {headline}")
+        self.log("    " + detail)
+        self.step("operate", "done" if go else "warn", f"coherence {final:.3f} ({headline})")
+
+        if not go:
+            self.ask(
+                f"Coherence settled at {final:.3f}, below the {dsp.COHERENCE_GO_NOGO:.2f} "
+                "go/no-go line.\n\n"
+                "Calibration will finish and your settings will be saved -- this is not\n"
+                "an error, and short-range stationary-target work is still worth doing.\n\n"
+                "But a moving-target search at this coherence will not succeed. The fix\n"
+                "is a more directive reference antenna with a cleaner line of sight to\n"
+                "the tower, not more processing.",
+                buttons=("UNDERSTOOD",), title="Below the go/no-go line:")
+
+    # -- 7. self-ambiguity --------------------------------------------------
+    def _step_selfamb(self, fs, roles):
+        """Characterise the illuminator's own waveform structure, once per site.
+
+        Delay bins where the transmitter correlates with itself are not clutter
+        and not targets. Two of them cost the 2026-09-19 session most of a day.
+        Knowing them up front is free; it is one frame of arithmetic.
+        """
+        self.step("selfamb", "running")
+        self.log("\nCharacterising the illuminator (reference channel self-ambiguity) ...")
+        ch0, ch1 = bu.capture_samples(self.sdr, 1_000_000)
+        ref, _surv = roles.split(ch0, ch1)
+        sa = dsp.self_ambiguity(ref, fs, max_delay_samples=300, max_doppler_hz=2000.0)
+        prof, floor = dsp.self_ambiguity_profile(sa)
+        hot = [int(d) for d in np.argsort(prof)[::-1][:10] if prof[d] > 10]
+        self.results["self_ambiguity_hot_bins"] = {int(d): round(float(prof[d]), 1)
+                                                   for d in sorted(hot)}
+        if hot:
+            self.log("    delay bins where this transmitter correlates with itself:")
+            for d in sorted(hot):
+                self.log(f"        delay {d:3d}  {prof[d]:+6.1f} dB   "
+                         f"({d * dsp.C_M_S / fs:.0f} m excess path)")
+            self.log("    These are masked automatically. They are not targets, and a")
+            self.log("    strong peak at one of them means nothing.")
+        else:
+            self.log("    No strong self-structure found -- unusually clean illuminator.")
+        self.step("selfamb", "done", f"{len(hot)} structured bin(s)")
+
+    # -- 8. apply -----------------------------------------------------------
+    def _step_apply(self):
+        self.step("apply", "running")
+        r = self.results
+        self.log("\nApplying and saving ...")
+        self._emit("apply", results=dict(r))
+        self.log(f"    LO          {r['lo']/1e6:.3f} MHz")
+        self.log(f"    gain0       {r['gain0']:.1f} dB  ({r['roles'].label(0)})")
+        self.log(f"    gain1       {r['gain1']:.1f} dB  ({r['roles'].label(1)})")
+        self.log(f"    roles       {r['roles'].describe()}")
+        self.log(f"    coherence   {r.get('operating_coherence', 0):.3f} in operating geometry")
+        self.log("\nSaved to captures/session.json. The CLI reads the same file, so")
+        self.log("`python3 bring_up.py capture --duration 30 --label ...` will now use")
+        self.log("these settings with no arguments.")
+        self.step("apply", "done", "saved")
+
+
+class CalibrationTab(ttk.Frame):
+    """The wizard's UI. Owns no procedure logic -- it renders what the worker
+    emits and reports button clicks back. Keeping the sequence entirely in the
+    worker is what lets it read as linear code."""
+
+    STATUS_GLYPH = {"pending": "  ", "running": "> ", "done": "OK", "warn": "! ", "failed": "X "}
+    STATUS_COLOR = {"pending": "#888", "running": "#0b63ce", "done": "#0a7a2f",
+                    "warn": "#a86414", "failed": "#b00020"}
+
+    def __init__(self, parent, app):
+        super().__init__(parent)
+        self.app = app
+        self.worker = None
+        self.stop_event = None
+        self.ui_q = queue.Queue()
+        self._buttons = []
+
+        top = ttk.Frame(self, padding=(10, 8))
+        top.pack(fill="x")
+        self.start_btn = ttk.Button(top, text="Start guided calibration", command=self.on_start)
+        self.start_btn.pack(side="left")
+        self.abort_btn = ttk.Button(top, text="Abort", command=self.on_abort, state="disabled")
+        self.abort_btn.pack(side="left", padx=(6, 0))
+        self.headline_var = tk.StringVar(
+            value="Runs the whole bring-up for you and stops when something physical "
+                  "needs doing.")
+        ttk.Label(top, textvariable=self.headline_var, foreground="#555").pack(side="left", padx=14)
+
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True)
+
+        # --- left: the checklist ---
+        left = ttk.LabelFrame(body, text="Steps", padding=8)
+        left.pack(side="left", fill="y", padx=(10, 6), pady=6)
+        self.step_labels = {}
+        for key, title in CALIBRATION_STEPS:
+            v = tk.StringVar(value=f"   {title}")
+            lab = tk.Label(left, textvariable=v, font=("Menlo", 11), anchor="w",
+                           justify="left", fg=self.STATUS_COLOR["pending"])
+            lab.pack(anchor="w", pady=1)
+            self.step_labels[key] = (v, lab, title)
+
+        # --- right: instruction, buttons, live readout, log ---
+        right = ttk.Frame(body)
+        right.pack(side="left", fill="both", expand=True, padx=(4, 10), pady=6)
+
+        self.prompt_frame = ttk.LabelFrame(right, text="Action needed", padding=10)
+        self.prompt_title = tk.StringVar(value="")
+        tk.Label(self.prompt_frame, textvariable=self.prompt_title,
+                 font=("Menlo", 12, "bold"), fg="#b06000", anchor="w").pack(anchor="w")
+        self.prompt_text = tk.StringVar(value="")
+        tk.Label(self.prompt_frame, textvariable=self.prompt_text, font=("Menlo", 12),
+                 justify="left", anchor="w").pack(anchor="w", pady=(6, 10))
+        self.button_row = ttk.Frame(self.prompt_frame)
+        self.button_row.pack(anchor="w")
+        # Not packed until there's actually a prompt -- an empty box that never
+        # does anything trains you to stop looking at it.
+        self.prompt_frame.pack_forget()
+
+        self.live_var = tk.StringVar(value="")
+        self.live_label = tk.Label(right, textvariable=self.live_var, font=("Menlo", 13),
+                                    justify="left", anchor="w", fg="#0b63ce")
+        self.live_label.pack(anchor="w", pady=(4, 2))
+
+        self.log = scrolledtext.ScrolledText(right, font=("Menlo", 11), height=18)
+        self.log.pack(fill="both", expand=True)
+        self.log.configure(state="disabled")
+        self._log("Guided calibration\n"
+                  "==================\n\n"
+                  "Click 'Start guided calibration' above. It will:\n"
+                  "  * find the strongest illuminator and tune to it\n"
+                  "  * set both channel gains automatically\n"
+                  "  * work out which SMA port is which logical channel\n"
+                  "  * check the receiver is coherent\n"
+                  "  * let you aim the reference antenna against a live reading\n"
+                  "  * characterise the illuminator's own waveform structure\n"
+                  "  * save everything, so the CLI and the other tabs pick it up\n\n"
+                  "It stops and tells you whenever an antenna or cable needs moving.\n"
+                  "You can Abort at any point; nothing is saved until the last step.\n")
+
+    # ---- logging / rendering --------------------------------------------
+    def _log(self, text):
+        self.log.configure(state="normal")
+        self.log.insert("end", text + "\n")
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def _set_step(self, key, status, detail):
+        if key not in self.step_labels:
+            return
+        var, lab, title = self.step_labels[key]
+        glyph = self.STATUS_GLYPH.get(status, "  ")
+        var.set(f"{glyph} {title}" + (f"\n     {detail}" if detail else ""))
+        lab.configure(fg=self.STATUS_COLOR.get(status, "#888"))
+
+    def _show_prompt(self, title, text, buttons):
+        self.prompt_title.set(title)
+        self.prompt_text.set(text)
+        for b in self._buttons:
+            b.destroy()
+        self._buttons = []
+        for label in buttons:
+            b = tk.Button(self.button_row, text=label, font=("Menlo", 12, "bold"),
+                          command=lambda lbl=label: self._answer(lbl),
+                          fg="white", width=max(8, len(label) + 2),
+                          bg={"ABORT": "#b00020"}.get(label, "#0a7a2f"))
+            b.pack(side="left", padx=(0, 8))
+            self._buttons.append(b)
+        self.prompt_frame.pack(fill="x", pady=(0, 8), before=self.live_label)
+        self.bell()
+
+    def _clear_prompt(self):
+        self.prompt_frame.pack_forget()
+        for b in self._buttons:
+            b.destroy()
+        self._buttons = []
+
+    def _answer(self, label):
+        if self.worker is not None:
+            self.worker.answer(label)
+        self._clear_prompt()
+
+    # ---- lifecycle -------------------------------------------------------
+    def on_start(self):
+        if not self.app.hw_busy.try_acquire("Guided calibration"):
+            messagebox.showwarning("Hardware busy",
+                                   f"The board is busy with '{self.app.hw_busy.label}'.")
+            return
+        for key, _t in CALIBRATION_STEPS:
+            self._set_step(key, "pending", "")
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.configure(state="disabled")
+        self.headline_var.set("Running...")
+        self.start_btn.configure(state="disabled")
+        self.abort_btn.configure(state="normal")
+        self.stop_event = threading.Event()
+        self.worker = CalibrationWorker(self.app.cfg, self.ui_q, self.stop_event)
+        self.worker.start()
+        self.after(80, self.poll)
+
+    def on_abort(self):
+        if self.stop_event is not None:
+            self.stop_event.set()
+        if self.worker is not None:
+            self.worker.answer("ABORT")
+        self.abort_btn.configure(state="disabled")
+        self.headline_var.set("Aborting...")
+
+    def poll(self):
+        try:
+            while True:
+                kind, p = self.ui_q.get_nowait()
+                if kind == "log":
+                    self._log(p["text"])
+                elif kind == "step":
+                    self._set_step(p["key"], p["status"], p["detail"])
+                elif kind == "live":
+                    self.live_var.set(p["text"])
+                elif kind == "prompt":
+                    self._show_prompt(p["title"], p["text"], p["buttons"])
+                elif kind == "prompt_clear":
+                    self._clear_prompt()
+                elif kind == "apply":
+                    self.app.apply_calibration(p["results"])
+                elif kind == "done":
+                    self.headline_var.set("Calibration complete -- settings applied.")
+                elif kind == "aborted":
+                    self.headline_var.set("Aborted. Nothing was saved.")
+                elif kind == "failed":
+                    self.headline_var.set("Calibration failed.")
+                    messagebox.showerror("Calibration failed", p["error"])
+                elif kind == "finished":
+                    self._finish()
+                    return
+        except queue.Empty:
+            pass
+        if self.worker is not None and self.worker.is_alive():
+            self.after(80, self.poll)
+        else:
+            self._finish()
+
+    def _finish(self):
+        self._clear_prompt()
+        self.live_var.set("")
+        self.start_btn.configure(state="normal")
+        self.abort_btn.configure(state="disabled")
+        if self.worker is not None:
+            self.app.hw_busy.release()
+            self.worker = None
+
+    def shutdown(self):
+        if self.stop_event is not None:
+            self.stop_event.set()
+        if self.worker is not None:
+            self.worker.answer("ABORT")
+            self.worker.join(timeout=3)
 
 
 class DiagnosticsTab(ttk.Frame):
@@ -909,10 +1749,10 @@ class DiagnosticsTab(ttk.Frame):
         super().__init__(parent)
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True)
-        nb.add(SweepPanel(nb, app), text="Sweep")
-        nb.add(GainsPanel(nb, app), text="Gains")
-        nb.add(MappingPanel(nb, app), text="Mapping")
-        nb.add(CoherencePanel(nb, app), text="Coherence")
+        self.panels = [SweepPanel(nb, app), GainsPanel(nb, app),
+                       MappingPanel(nb, app), CoherencePanel(nb, app)]
+        for panel, name in zip(self.panels, ("Sweep", "Gains", "Mapping", "Coherence")):
+            nb.add(panel, text=name)
 
 
 # =============================================================================
@@ -926,7 +1766,7 @@ class LiveStreamWorker(threading.Thread):
     always shows the freshest data even if CAF compute falls behind the
     hardware's capture rate."""
 
-    def __init__(self, cfg, params, waterfall_q, caf_q, status_q, stop_event):
+    def __init__(self, cfg, params, waterfall_q, caf_q, status_q, stop_event, coh_q):
         super().__init__(daemon=True)
         self.cfg = cfg
         self.params = params
@@ -934,6 +1774,8 @@ class LiveStreamWorker(threading.Thread):
         self.caf_q = caf_q
         self.status_q = status_q
         self.stop_event = stop_event
+        self.coh_q = coh_q
+        self.self_amb = None
 
     @staticmethod
     def _put_latest(q, item):
@@ -956,12 +1798,14 @@ class LiveStreamWorker(threading.Thread):
             # like 200000 for a round CIT). capture_samples() loops rx()
             # calls until frame_len samples are collected regardless.
             sdr = bu.open_sdr(cfg.uri, cfg.buffer_size)
-            applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, cfg.lo, cfg.gain0, cfg.gain1)
+            applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, cfg.lo,
+                                      cfg.gain0, cfg.gain1, roles=cfg.roles)
         except Exception as e:  # noqa: BLE001
             self.status_q.put(("error", str(e)))
             return
         fs = applied["sample_rate_hz"]
         self.status_q.put(("configured", applied))
+        roles = cfg.roles
 
         frame_count = 0
         t_last = time.time()
@@ -976,10 +1820,35 @@ class LiveStreamWorker(threading.Thread):
             f1, p1_db = welch_psd_db(ch1, fs, nperseg=p["wf_nperseg"])
             self._put_latest(self.waterfall_q, (f0, p0_db, p1_db))
 
-            caf, doppler_bins = compute_caf(
-                ch0, ch1, fs, p["max_doppler_hz"], p["n_doppler"], p["max_delay_samples"],
+            # ---------------------------------------------------------------
+            # THE fix. This used to be compute_caf(ch0, ch1, ...) -- i.e.
+            # ref=chan0, surv=chan1. On this rig chan0 is the SURVEILLANCE
+            # antenna, so the two were swapped, which puts a real echo at
+            # negative delay while only positive delays were ever read. Roles
+            # now come from the shared ChannelRoles object, so the GUI, the
+            # CLI and every capture sidecar agree.
+            # ---------------------------------------------------------------
+            ref, surv = roles.split(ch0, ch1)
+
+            coh = dsp.coherence(ref, surv, fs=fs)
+            self._put_latest(self.coh_q, coh)
+
+            # The illuminator's self-ambiguity changes only with the
+            # illuminator, so it is computed once per streaming session rather
+            # than per frame -- it is as expensive as the CAF itself.
+            if self.self_amb is None:
+                self.self_amb = dsp.self_ambiguity(
+                    ref, fs, max_delay_samples=p["max_delay_samples"],
+                    max_doppler_hz=p["max_doppler_hz"])
+
+            frame = dsp.process_frame(
+                ref, surv, fs, applied["lo_hz"],
+                cancel=p["cancel"], n_taps=p["taps"], n_batches=p["batches"],
+                max_delay_samples=p["max_delay_samples"],
+                max_doppler_hz=p["max_doppler_hz"],
+                self_amb=self.self_amb,
             )
-            self._put_latest(self.caf_q, (caf, doppler_bins, fs, applied["lo_hz"]))
+            self._put_latest(self.caf_q, frame)
 
             frame_count += 1
             now = time.time()
@@ -995,8 +1864,9 @@ class LiveStreamWorker(threading.Thread):
 class WaterfallPanel(ttk.Frame):
     HISTORY_ROWS = 150
 
-    def __init__(self, parent):
+    def __init__(self, parent, roles=None):
         super().__init__(parent)
+        self.roles = roles or dsp.DEFAULT_ROLES
         self.fig = Figure(figsize=(9, 6), dpi=100)
         self.ax0, self.ax1 = self.fig.subplots(2, 1, sharex=True)
         self.canvas = FigureCanvasTkAgg(self.fig, master=self)
@@ -1015,8 +1885,8 @@ class WaterfallPanel(ttk.Frame):
                                     cmap="viridis", extent=[-5, 5, 0, self.HISTORY_ROWS])
         self.im1 = self.ax1.imshow(self.buf1, aspect="auto", vmin=-100, vmax=-20,
                                     cmap="viridis", extent=[-5, 5, 0, self.HISTORY_ROWS])
-        self.ax0.set_ylabel("chan0 (ref)\ntime ->")
-        self.ax1.set_ylabel("chan1 (surv)\ntime ->")
+        self.ax0.set_ylabel(f"chan0 ({self.roles.label(0)})\ntime ->")
+        self.ax1.set_ylabel(f"chan1 ({self.roles.label(1)})\ntime ->")
         self.ax1.set_xlabel("frequency relative to LO (MHz)")
         self.fig.tight_layout()
 
@@ -1049,96 +1919,149 @@ class RangeDopplerPanel(ttk.Frame):
         self.canvas.get_tk_widget().pack(side="left", fill="both", expand=True)
         self.im = None
 
-        side = ttk.Frame(body, padding=12, width=220)
+        side = ttk.Frame(body, padding=12, width=240)
         side.pack(side="left", fill="y")
-        ttk.Label(side, text="Threshold (dB above floor):").pack(anchor="w")
-        self.threshold_var = tk.StringVar(value="20.0")
+        ttk.Label(side, text="Per-frame SNR threshold (dB):").pack(anchor="w")
+        self.threshold_var = tk.StringVar(value="12.0")
         ttk.Entry(side, textvariable=self.threshold_var, width=8).pack(anchor="w", pady=(0, 10))
 
+        # TARGET is now driven by track-before-detect, not by a single frame.
+        # Every artifact chased on 2026-09-19 could light a single-frame flag;
+        # none of them could persist AND move smoothly, which is what this
+        # requires. Field report rec 8.
+        self.tbd = dsp.TrackBeforeDetect(n_frames=6, min_hits=4, snr_threshold_db=12.0)
+
         self.target_var = tk.StringVar(value="clear")
-        self.target_label = tk.Label(side, textvariable=self.target_var, font=("Menlo", 20, "bold"),
-                                      fg="white", bg="#555", width=12)
+        self.target_label = tk.Label(side, textvariable=self.target_var, font=("Menlo", 18, "bold"),
+                                      fg="white", bg="#555", width=14)
         self.target_label.pack(pady=6)
 
+        self.track_var = tk.StringVar(value="no track yet")
+        ttk.Label(side, textvariable=self.track_var, justify="left", wraplength=210,
+                  foreground="#555").pack(anchor="w", pady=(0, 8))
+
         self.readout_var = tk.StringVar(value="")
-        ttk.Label(side, textvariable=self.readout_var, justify="left", wraplength=200).pack(anchor="w", pady=8)
+        ttk.Label(side, textvariable=self.readout_var, justify="left", wraplength=210,
+                  font=("Menlo", 10)).pack(anchor="w", pady=8)
 
         ttk.Label(
             side,
-            text="Direct-signal leakage always\nshows as a bright patch at\n"
-                 "zero-Doppler / zero-delay --\nexpected, not a target.\n\n"
-                 "LTE's own sync structure and\nstatic multipath can ALSO\n"
-                 "trigger TARGET on nothing\nmoving (see Guide tab). Trust\n"
-                 "a blob that MOVES across\nframes far more than any\nsingle frame's flag.",
+            text="TARGET requires a peak that\npersists across frames AND\nmoves smoothly. A bright\n"
+                 "static blob is illuminator\nstructure or clutter -- it is\nmasked from scoring and\n"
+                 "will not flag.\n\nThe physical limit still\napplies: if the coherence\n"
+                 "meter reads below 0.5,\ncancellation has nothing to\nwork with and a real weak\n"
+                 "target stays buried.",
             foreground="#b00020", justify="left",
-        ).pack(anchor="w", pady=(20, 0))
+        ).pack(anchor="w", pady=(14, 0))
 
-    def push(self, caf, doppler_bins, fs, lo_hz):
-        caf_db = 20 * np.log10(caf + 1e-9)
-        n_doppler, n_delay = caf_db.shape
+    def push(self, frame):
+        """Render one processed frame. Masking, cancellation and detection all
+        happened in pcr_dsp -- this only draws the result and runs the
+        multi-frame track test."""
+        caf_res, mask_report, det = frame.caf, frame.mask, frame.detection
+        caf_db = 20 * np.log10(caf_res.magnitude + 1e-12)
+        dop, n_delay = caf_res.doppler_hz, len(caf_res.delay_samples)
+        eligible = mask_report.mask
 
-        # Exclude two full bands -- not just their small intersection --
-        # from both the color-scale normalization and the detection score:
-        #   - near-zero DELAY, at ANY Doppler: the direct signal always
-        #     arrives at ~zero excess path length; leakage/windowing can
-        #     smear that across nearby Doppler bins too, so masking only
-        #     the (near-zero delay AND near-zero Doppler) rectangle let a
-        #     direct-signal artifact at nonzero apparent Doppler slip
-        #     through and get misreported as a moving target.
-        #   - near-zero DOPPLER, at ANY delay: static/ground clutter at
-        #     whatever range, standard "zero-Doppler notch" in PCR.
-        mask = np.ones_like(caf_db, dtype=bool)
-        i0 = np.argmin(np.abs(doppler_bins))
-        excl_d = max(2, n_doppler // 12)
-        excl_r = max(3, n_delay // 15)
-        mask[:, 0:excl_r] = False
-        mask[max(0, i0 - excl_d): i0 + excl_d + 1, :] = False
-
-        vmax = float(caf_db[mask].max()) if mask.any() else float(caf_db.max())
-        floor = float(np.median(caf_db[mask])) if mask.any() else float(np.median(caf_db))
+        # Colour scale set from eligible bins only, so the direct-signal patch
+        # and the illuminator's own structure cannot flatten everything else.
+        vmax = float(caf_db[eligible].max()) if eligible.any() else float(caf_db.max())
 
         if self.im is None:
             self.im = self.ax.imshow(
-                caf_db, aspect="auto", origin="lower", cmap="inferno",
-                extent=[doppler_bins[0], doppler_bins[-1], 0, n_delay],
-                vmin=vmax - 40, vmax=vmax,
+                caf_db.T, aspect="auto", origin="lower", cmap="inferno",
+                extent=[dop[0], dop[-1], 0, n_delay], vmin=vmax - 40, vmax=vmax,
             )
             self.ax.set_xlabel("Doppler (Hz)")
             self.ax.set_ylabel("delay (samples) -- uncalibrated excess path")
-            self.fig.colorbar(self.im, ax=self.ax, label="dB (clipped near direct-signal leakage)")
+            self.fig.colorbar(self.im, ax=self.ax, label="dB (scaled to eligible bins)")
         else:
-            self.im.set_data(caf_db)
-            self.im.set_extent([doppler_bins[0], doppler_bins[-1], 0, n_delay])
+            self.im.set_data(caf_db.T)
+            self.im.set_extent([dop[0], dop[-1], 0, n_delay])
             self.im.set_clim(vmax - 40, vmax)
 
-        peak_idx = np.unravel_index(np.argmax(np.where(mask, caf_db, -np.inf)), caf_db.shape)
-        peak_db = float(caf_db[peak_idx])
-        snr_db = peak_db - floor
-        doppler_hz = float(doppler_bins[peak_idx[0]])
-        delay_samples = int(peak_idx[1])
-        excess_path_m = delay_samples * 3e8 / fs
-        approx_velocity = doppler_hz * 3e8 / (2 * lo_hz) if lo_hz else 0.0
-
         try:
-            threshold_db = float(self.threshold_var.get())
+            self.tbd.snr_threshold_db = float(self.threshold_var.get())
         except ValueError:
-            threshold_db = 13.0
+            pass
+        # Smoothness limits follow the configured search span, so changing the
+        # Doppler window doesn't silently change what counts as "a jump".
+        self.tbd.scale_to(caf_res)
 
-        if snr_db > threshold_db:
+        verdict = self.tbd.update(det)
+        if verdict.confirmed:
             self.target_var.set("TARGET")
             self.target_label.configure(bg="#0a7a2f")
         else:
             self.target_var.set("clear")
             self.target_label.configure(bg="#555")
+        self.track_var.set(verdict.reason)
 
-        self.readout_var.set(
-            f"peak SNR: {snr_db:.1f} dB\n"
-            f"Doppler: {doppler_hz:+.0f} Hz\n"
-            f"approx velocity: {approx_velocity:+.1f} m/s\n"
-            f"delay: {delay_samples} samples\n"
-            f"excess path: {excess_path_m:.0f} m"
-        )
+        canc = (f"cancellation: {frame.cancellation.cancellation_db:.1f} dB\n"
+                if frame.cancellation else "")
+        if det is not None:
+            self.readout_var.set(
+                f"coherence: {frame.coherence.value:.3f}\n" + canc +
+                f"peak SNR: {det.snr_db:.1f} dB\n"
+                f"Doppler: {det.doppler_hz:+.0f} Hz\n"
+                f"approx velocity: {det.velocity_m_s:+.1f} m/s\n"
+                f"delay: {det.delay_samples} samples\n"
+                f"excess path: {det.range_m:.0f} m\n"
+                f"eligible bins: {mask_report.eligible_fraction:.0%}"
+            )
+        else:
+            self.readout_var.set(f"coherence: {frame.coherence.value:.3f}\n" + canc +
+                                 "no eligible peak this frame")
         self.canvas.draw_idle()
+
+
+class CoherenceMeter(ttk.Frame):
+    """Live inter-channel coherence -- field report rec 2, the go/no-go gate.
+
+    This is the most useful thing on the Live Radar tab, and it is deliberately
+    placed above the pretty plots. The 2026-09-19 session established that
+    clutter cancellation tracks raw coherence directly, and that the highest-
+    leverage fix available is aiming a more directive reference antenna. You
+    cannot aim an antenna against a number that takes a capture-and-analyse
+    cycle to see; you can aim it against this.
+    """
+
+    def __init__(self, parent):
+        super().__init__(parent, padding=(10, 6))
+        ttk.Label(self, text="Inter-channel coherence:",
+                  font=("Menlo", 12, "bold")).pack(side="left")
+        self.value_var = tk.StringVar(value="--")
+        self.value_label = tk.Label(self, textvariable=self.value_var, font=("Menlo", 16, "bold"),
+                                     fg="white", bg="#555", width=7)
+        self.value_label.pack(side="left", padx=8)
+        self.verdict_var = tk.StringVar(value="not streaming")
+        tk.Label(self, textvariable=self.verdict_var, font=("Menlo", 11, "bold"),
+                 width=10).pack(side="left")
+        self.detail_var = tk.StringVar(value="")
+        ttk.Label(self, textvariable=self.detail_var, font=("Menlo", 10),
+                  foreground="#555").pack(side="left", padx=8)
+        self.history = []
+
+    def reset(self):
+        self.history.clear()
+        self.value_var.set("--")
+        self.verdict_var.set("starting...")
+        self.detail_var.set("")
+
+    def push(self, coh):
+        go, headline, _detail = dsp.coherence_verdict(coh.value)
+        self.history.append(coh.value)
+        self.value_var.set(f"{coh.value:.3f}")
+        # Colour by the same bands the CLI verdict uses, so the two agree.
+        colour = ("#0a7a2f" if coh.value >= 0.7 else
+                  "#a86414" if coh.value >= dsp.COHERENCE_GO_NOGO else "#b00020")
+        self.value_label.configure(bg=colour)
+        self.verdict_var.set(headline)
+        detail = (f"best {max(self.history):.3f} | expect "
+                  f"~{dsp.expected_cancellation_db(coh.value):.1f} dB cancellation")
+        if coh.inflated_by_self_structure:
+            detail += f" | ridge {coh.outside_value:.2f}@lag{coh.outside_lag:+d} = illuminator"
+        self.detail_var.set(detail)
 
 
 class LiveRadarTab(ttk.Frame):
@@ -1149,6 +2072,7 @@ class LiveRadarTab(ttk.Frame):
         self.stop_event = None
         self.waterfall_q = queue.Queue(maxsize=1)
         self.caf_q = queue.Queue(maxsize=1)
+        self.coh_q = queue.Queue(maxsize=1)
         self.status_q = queue.Queue()
 
         controls = ttk.Frame(self, padding=8)
@@ -1167,28 +2091,49 @@ class LiveRadarTab(ttk.Frame):
         self.stop_btn = ttk.Button(controls, text="Stop Live", command=self.on_stop, state="disabled")
         self.stop_btn.pack(side="left", padx=(6, 0))
 
-        field(controls, "Frame (samples):", "frame_len", 200000)
-        field(controls, "Doppler bins:", "n_doppler", 61)
-        field(controls, "Max Doppler (Hz):", "max_doppler_hz", 4000)
+        field(controls, "Frame (samples):", "frame_len", 500000)
+        field(controls, "Max Doppler (Hz):", "max_doppler_hz", 2000)
         field(controls, "Max delay (samples):", "max_delay_samples", 300)
+
+        cancel_row = ttk.Frame(self, padding=(8, 0))
+        cancel_row.pack(fill="x")
+        ttk.Label(cancel_row, text="Clutter cancellation:").pack(side="left")
+        self.cancel_var = tk.StringVar(value="eca-b")
+        ttk.Combobox(cancel_row, textvariable=self.cancel_var, width=8, state="readonly",
+                      values=["eca-b", "clean", "none"]).pack(side="left", padx=(4, 12))
+        ttk.Label(cancel_row, text="Taps:").pack(side="left")
+        self.param_vars["taps"] = tk.StringVar(value="64")
+        ttk.Entry(cancel_row, textvariable=self.param_vars["taps"], width=6).pack(side="left")
+        ttk.Label(cancel_row, text="Batches:").pack(side="left", padx=(10, 2))
+        self.param_vars["batches"] = tk.StringVar(value="8")
+        ttk.Entry(cancel_row, textvariable=self.param_vars["batches"], width=6).pack(side="left")
 
         self.status_var = tk.StringVar(value="Not streaming.")
         ttk.Label(self, textvariable=self.status_var, font=("Menlo", 11)).pack(anchor="w", padx=12)
 
+        self.coherence_meter = CoherenceMeter(self)
+        self.coherence_meter.pack(fill="x", padx=6, pady=(4, 0))
+
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True)
-        self.waterfall_panel = WaterfallPanel(nb)
+        self.waterfall_panel = WaterfallPanel(nb, app.cfg.roles)
         self.rd_panel = RangeDopplerPanel(nb)
         nb.add(self.waterfall_panel, text="Waterfall")
         nb.add(self.rd_panel, text="Range-Doppler")
 
     def _read_params(self):
         g = self.param_vars
+        # No n_doppler field any more: the CAF's Doppler grid is an FFT of the
+        # frame, so its resolution is 1/CIT and its bin count follows from the
+        # frame length. The old free-choice linspace could imply a finer
+        # resolution than the integration time actually supported.
         return dict(
             frame_len=int(g["frame_len"].get()),
-            n_doppler=int(g["n_doppler"].get()),
             max_doppler_hz=float(g["max_doppler_hz"].get()),
             max_delay_samples=int(g["max_delay_samples"].get()),
+            cancel=None if self.cancel_var.get() == "none" else self.cancel_var.get(),
+            taps=int(g["taps"].get()),
+            batches=int(g["batches"].get()),
             wf_nperseg=256,
         )
 
@@ -1203,8 +2148,10 @@ class LiveRadarTab(ttk.Frame):
             return
 
         self.stop_event = threading.Event()
+        self.coherence_meter.reset()
+        self.rd_panel.tbd.reset()
         self.worker = LiveStreamWorker(self.app.cfg, params, self.waterfall_q, self.caf_q,
-                                        self.status_q, self.stop_event)
+                                        self.status_q, self.stop_event, self.coh_q)
         self.worker.start()
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
@@ -1243,8 +2190,12 @@ class LiveRadarTab(ttk.Frame):
             pass
 
         try:
-            caf, doppler_bins, fs, lo_hz = self.caf_q.get_nowait()
-            self.rd_panel.push(caf, doppler_bins, fs, lo_hz)
+            self.coherence_meter.push(self.coh_q.get_nowait())
+        except queue.Empty:
+            pass
+
+        try:
+            self.rd_panel.push(self.caf_q.get_nowait())
         except queue.Empty:
             pass
 
@@ -1282,15 +2233,67 @@ class App(tk.Tk):
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True)
         nb.add(GuideTab(nb), text="Guide")
-        nb.add(ConfigTab(nb, self), text="Configure")
-        nb.add(DiagnosticsTab(nb, self), text="Diagnostics")
+        self.calibration_tab = CalibrationTab(nb, self)
+        nb.add(self.calibration_tab, text="Calibration")
+        self.config_tab = ConfigTab(nb, self)
+        nb.add(self.config_tab, text="Configure")
+        self.diagnostics_tab = DiagnosticsTab(nb, self)
+        nb.add(self.diagnostics_tab, text="Diagnostics")
         self.live_tab = LiveRadarTab(nb, self)
         nb.add(self.live_tab, text="Live Radar")
+        self.notebook = nb
+        # Calibration first: it's the thing to do on arriving at a site, and
+        # it leaves every other tab correctly configured.
+        nb.select(1)
 
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
+    def apply_calibration(self, results):
+        """Write calibration results into the live config, the UI, and session.json.
+
+        "The settings set themselves" means all three: the in-memory config the
+        other tabs read, the entry boxes you can see, and the file the CLI
+        reads -- otherwise you finish a calibration and still have to retype
+        the numbers somewhere.
+        """
+        cfg = self.cfg
+        cfg.lo = float(results["lo"])
+        cfg.gain0 = float(results["gain0"])
+        cfg.gain1 = float(results["gain1"])
+        cfg.roles = results["roles"]
+
+        session = {
+            "lo": cfg.lo, "gain0": cfg.gain0, "gain1": cfg.gain1,
+            "sample_rate": cfg.sample_rate, "rf_bandwidth": cfg.rf_bandwidth,
+            "channel_roles": cfg.roles.to_dict(),
+            "calibrated": datetime.datetime.now().isoformat(),
+        }
+        for key in ("operating_coherence", "best_coherence", "calibration_coherence",
+                    "drift_deg_s", "residual_deg", "self_ambiguity_hot_bins"):
+            if key in results:
+                session[key] = results[key]
+        bu.save_session(cfg.outdir, session)
+        self.refresh_from_config()
+
+    def refresh_from_config(self):
+        """Push cfg values into every entry box that mirrors them."""
+        cfg = self.cfg
+        for key, value in (("lo", cfg.lo), ("gain0", cfg.gain0), ("gain1", cfg.gain1),
+                           ("sample_rate", cfg.sample_rate),
+                           ("rf_bandwidth", cfg.rf_bandwidth), ("uri", cfg.uri)):
+            var = self.config_tab.vars.get(key)
+            if var is not None:
+                var.set(str(value))
+        self.config_tab.relabel_gain_rows()
+        for panel in self.diagnostics_tab.panels:
+            var = panel.param_vars.get("lo")
+            if var is not None:
+                var.set(str(cfg.lo))
+        self.live_tab.waterfall_panel.roles = cfg.roles
+
     def on_close(self):
         self.live_tab.shutdown()
+        self.calibration_tab.shutdown()
         self.destroy()
 
 
