@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.DS_Store
+.claude/settings.local.json
+
+# Raw field captures: large binary I/Q data + JSON sidecars, not source.
+# Tracked in the field report / CLAUDE.md instead of git.
+captures/
