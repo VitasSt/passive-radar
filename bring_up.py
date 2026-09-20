@@ -1641,15 +1641,13 @@ def cmd_analyze(args):
     fs = float(meta["sample_rate_hz"])
     lo_hz = float(meta.get("lo_hz", DEFAULT_LO_HZ))
     total = int(meta["total_samples"])
-    roles = dsp.ChannelRoles.from_dict(meta.get("channel_roles")) if not args.ref_chan else \
-        dsp.ChannelRoles(ref_chan=int(args.ref_chan), surv_chan=1 - int(args.ref_chan),
-                         source="--ref-chan override")
+    roles = dsp.capture_roles(meta, args.ref_chan)
 
     frame = int(args.frame_samples)
     n_frames = min(int(args.frames), max(1, total // frame))
     print(f"  {total:,} samples ({total / fs:.1f} s) at {fs / 1e6:.3f} MSPS, LO {lo_hz / 1e6:.3f} MHz")
     print(f"  {roles.describe()}")
-    if "channel_roles" not in meta:
+    if "channel_roles" not in meta and args.ref_chan is None:
         print("  (this capture predates role recording; reading it under the confirmed "
               "wiring for this rig -- pass --ref-chan to override)")
     print(f"  analysing {n_frames} frame(s) of {frame:,} samples "
@@ -1759,9 +1757,7 @@ def cmd_static(args):
 
     fs = float(meta["sample_rate_hz"])
     total = int(meta["total_samples"])
-    roles = dsp.ChannelRoles.from_dict(meta.get("channel_roles")) if args.ref_chan is None else \
-        dsp.ChannelRoles(ref_chan=int(args.ref_chan), surv_chan=1 - int(args.ref_chan),
-                         source="--ref-chan override")
+    roles = dsp.capture_roles(meta, args.ref_chan)
     seg_samples = int(round(args.segment * fs))
     n_segments = max(1, total // seg_samples)
 

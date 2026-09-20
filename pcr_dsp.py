@@ -208,14 +208,26 @@ def load_capture(capture_dir, max_samples=None, offset=0, dtype=np.complex64):
     return ch0, ch1, meta
 
 
-def capture_roles(meta):
+def capture_roles(meta, ref_chan=None):
     """Recover the ChannelRoles a capture was recorded under.
 
     Captures written before roles were recorded have no entry; those all come
     from the 2026-09-19/20 session on this rig, whose true wiring the
     disconnect test established, so DEFAULT_ROLES is the correct reading of
     them -- what changed on 2026-09-21 was the labelling, not the cabling.
+
+    `ref_chan` is the --ref-chan override and must be tested against None, not
+    for truthiness: chan0 is a legitimate reference channel and `--ref-chan 0`
+    is precisely the flag you type to re-read a capture under the mirrored
+    (LEGACY_ROLES) hypothesis. Every read-side caller funnels through here
+    rather than inlining the branch, because the inlined copies drifted --
+    analyze used `if not args.ref_chan` and silently dropped `--ref-chan 0`
+    while static used `is None` and honoured it.
     """
+    if ref_chan is not None:
+        ref = int(ref_chan)
+        return ChannelRoles(ref_chan=ref, surv_chan=1 - ref,
+                            source="--ref-chan override")
     return ChannelRoles.from_dict(meta.get("channel_roles"))
 
 
@@ -1339,6 +1351,31 @@ def run_self_tests(verbose=True):
         _check("ChannelRoles rejects duplicate channels", False)
     except ValueError:
         _check("ChannelRoles rejects duplicate channels", True)
+
+    # capture_roles: the read side of the sidecar contract. Regression for a
+    # real divergence -- cmd_analyze guarded its override with `if not
+    # args.ref_chan` while cmd_static used `is None`, so `--ref-chan 0` was
+    # silently dropped by analyze and honoured by static. chan0 is a valid
+    # reference channel, so the override MUST be tested against None; 0 is the
+    # exact value you pass to re-read a capture under the mirrored wiring.
+    sidecar = {"channel_roles": DEFAULT_ROLES.to_dict()}
+    _check("capture_roles reads the roles a capture was recorded under",
+           capture_roles(sidecar) == DEFAULT_ROLES, capture_roles(sidecar).describe())
+    _check("capture_roles falls back to the confirmed wiring for legacy captures",
+           capture_roles({}) == DEFAULT_ROLES, capture_roles({}).describe())
+    for override in (0, 1):
+        got = capture_roles(sidecar, override)
+        _check(f"capture_roles honours --ref-chan {override} over the sidecar",
+               got.ref_chan == override and got.surv_chan == 1 - override
+               and got.source == "--ref-chan override",
+               got.describe())
+    _check("capture_roles treats --ref-chan 0 as an override, not as absent",
+           capture_roles(sidecar, 0) != capture_roles(sidecar, None),
+           f"with 0: {capture_roles(sidecar, 0).describe()}")
+    _check("capture_roles override of chan0 reproduces the legacy wiring",
+           capture_roles(sidecar, 0).split(np.array([1]), np.array([3]))[0][0] ==
+           LEGACY_ROLES.split(np.array([1]), np.array([3]))[0][0],
+           "chan0 as reference mirrors LEGACY_ROLES.split")
 
     # --- correlation sign convention ----------------------------------------
     n, fs, d_true = 20000, 10e6, 41
