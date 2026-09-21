@@ -973,6 +973,248 @@ def peak_detection(caf_res, mask_report, lo_hz):
     )
 
 
+# =============================================================================
+# Bistatic geometry helpers -- what this rig can actually resolve
+# =============================================================================
+
+
+def delay_bin_m(fs):
+    """Excess bistatic path length represented by one delay bin, metres."""
+    return C_M_S / float(fs)
+
+
+def doppler_for_speed_hz(v_m_s, lo_hz):
+    """Maximum bistatic Doppler for a target closing at `v_m_s`, Hz.
+
+    The 2*v/lambda monostatic bound. True bistatic Doppler is this scaled by
+    cos(beta/2)*cos(delta) for the actual geometry, so read it as a ceiling,
+    not a prediction.
+    """
+    return 2.0 * np.asarray(v_m_s, dtype=float) * float(lo_hz) / C_M_S
+
+
+def speed_for_doppler_m_s(f_d_hz, lo_hz):
+    """Inverse of doppler_for_speed_hz: the slowest target that could produce it."""
+    return np.asarray(f_d_hz, dtype=float) * C_M_S / (2.0 * float(lo_hz))
+
+
+#: Mask settings for SHORT-RANGE targets (cars, and later drones) rather than
+#: aircraft. This is not a tuning preference, it is geometry:
+#:
+#: At 10 MSPS one delay bin is 30 m of excess bistatic path, so a car a few
+#: hundred metres away sits in the first one or two delay bins -- inside the
+#: `zero_delay_bins=3` direct-path band the aircraft defaults throw away. Cars
+#: are not range-resolved by this rig at all; they are resolved in DOPPLER,
+#: where they are comfortably clear of the clutter notch (30 km/h is ~102 Hz
+#: at 1827.959 MHz, against a +/-25 Hz notch).
+#:
+#: So the short-range preset trades range exclusion for Doppler exclusion:
+#: keep only the single true direct-path bin, and widen the zero-Doppler notch
+#: to kill more static clutter, since anything slower than ~12 km/h is not the
+#: target class anyway. Detection then rests entirely on the Doppler axis --
+#: which means the CIT must be long enough to resolve it (see
+#: min_cit_for_speed_s) and the zero-Doppler notch is now load-bearing.
+SHORT_RANGE_MASK_KWARGS = {
+    "zero_delay_bins": 1,
+    "zero_doppler_hz": 45.0,
+}
+
+
+def min_cit_for_speed_s(v_m_s, lo_hz, bins=3.0):
+    """Coherent integration time needed to put `v_m_s` `bins` clear of DC.
+
+    Doppler resolution is 1/CIT, so separating a slow target from the clutter
+    notch is an integration-time question before it is a threshold question.
+    """
+    fd = float(doppler_for_speed_hz(v_m_s, lo_hz))
+    if fd <= 0:
+        return float("inf")
+    return float(bins) / fd
+
+
+def short_range_report(fs, lo_hz, speeds_kmh=(10, 20, 30, 50, 90)):
+    """Plain-language check that this rig can see the target class you want.
+
+    Prints what one delay bin means, what each speed looks like in Doppler,
+    and whether the short-range mask preset would pass it.
+    """
+    lines = [f"bistatic geometry at fs={fs/1e6:.3f} MSPS, LO={lo_hz/1e6:.3f} MHz",
+             f"  one delay bin      = {delay_bin_m(fs):.0f} m of excess path",
+             f"  zero-Doppler notch = +/-{SHORT_RANGE_MASK_KWARGS['zero_doppler_hz']:.0f} Hz "
+             f"(passes > {speed_for_doppler_m_s(SHORT_RANGE_MASK_KWARGS['zero_doppler_hz'], lo_hz)*3.6:.1f} km/h)",
+             f"  direct-path mask   = {SHORT_RANGE_MASK_KWARGS['zero_delay_bins']} bin "
+             f"({SHORT_RANGE_MASK_KWARGS['zero_delay_bins']*delay_bin_m(fs):.0f} m)"]
+    notch = SHORT_RANGE_MASK_KWARGS["zero_doppler_hz"]
+    for kmh in speeds_kmh:
+        fd = doppler_for_speed_hz(kmh / 3.6, lo_hz)
+        ok = "passes notch" if fd > notch else "INSIDE NOTCH -- invisible"
+        lines.append(f"  {kmh:3d} km/h -> {fd:6.1f} Hz max Doppler, CIT >= "
+                     f"{min_cit_for_speed_s(kmh/3.6, lo_hz)*1e3:5.1f} ms   {ok}")
+    return "\n".join(lines)
+
+
+# =============================================================================
+# Session-level views -- max-hold and detection history
+# =============================================================================
+#
+# Both exist because a single frame cannot distinguish a target from an
+# artifact, and the 2026-09-19 session had no way to look at a whole capture
+# at once. They are deliberately plain accumulators holding no plotting code:
+# pcr_dsp stays numpy/scipy only, and bring_up.py renders them.
+
+
+class MaxHold:
+    """Element-wise maximum of every CAF surface pushed through it.
+
+    Transient noise averages to a flat floor under a maximum while anything
+    persistent -- the direct-path ridge, the zero-Doppler clutter line, the
+    illuminator's own self-ambiguity bins -- accumulates and stands out. It is
+    the picture-shaped counterpart of self_ambiguity_profile(): that function
+    scores structure per delay bin, this shows where the structure actually
+    sits on the delay/Doppler plane, including which of it the masks remove.
+
+    Surfaces must share a shape; mixing CAF geometries is a bug, not something
+    to silently reconcile by cropping.
+    """
+
+    def __init__(self):
+        self.magnitude = None
+        self.doppler_hz = None
+        self.delay_samples = None
+        self.n_frames = 0
+        self.fs = None
+        self.cit_s = None
+
+    def push(self, caf_res):
+        mag = np.asarray(caf_res.magnitude, dtype=float)
+        if self.magnitude is None:
+            self.magnitude = mag.copy()
+            self.doppler_hz = np.asarray(caf_res.doppler_hz, dtype=float).copy()
+            self.delay_samples = np.asarray(caf_res.delay_samples).copy()
+            self.fs = caf_res.fs
+            self.cit_s = caf_res.cit_s
+        else:
+            if mag.shape != self.magnitude.shape:
+                raise ValueError(
+                    f"max-hold shape mismatch: got {mag.shape}, holding {self.magnitude.shape} "
+                    "-- every frame must use the same CAF geometry"
+                )
+            np.maximum(self.magnitude, mag, out=self.magnitude)
+        self.n_frames += 1
+        return self
+
+    def db(self, floor_percentile=50.0):
+        """Max-held surface in dB relative to its own percentile floor."""
+        if self.magnitude is None:
+            raise ValueError("max-hold is empty -- push at least one CAF surface first")
+        db = 20 * np.log10(self.magnitude + 1e-12)
+        return db - float(np.percentile(db, floor_percentile))
+
+    def range_m(self):
+        return self.delay_samples * C_M_S / self.fs
+
+    def summary(self):
+        if self.magnitude is None:
+            return "max-hold: empty"
+        db = self.db()
+        i, j = np.unravel_index(int(np.argmax(db)), db.shape)
+        return (f"max-hold over {self.n_frames} frame(s): peak {db[i, j]:.1f} dB at "
+                f"delay {int(self.delay_samples[j])} samples "
+                f"({self.delay_samples[j] * C_M_S / self.fs:.0f} m), "
+                f"Doppler {self.doppler_hz[i]:+.0f} Hz")
+
+
+class DetectionHistory:
+    """Every frame's peak detection against wall-clock, kept for plotting.
+
+    The single most useful passive-radar display is not any one frame -- it is
+    the scatter of per-frame detections over time, where a real target draws a
+    smooth continuous curve out of a field of uncorrelated false alarms and a
+    fixed artifact draws a dead-flat horizontal line. TrackBeforeDetect already
+    applies that test numerically over a short window; this keeps the raw
+    series so the whole capture can be looked at, including the frames that
+    were rejected.
+
+    Frames with no detection are recorded as gaps (push None) rather than
+    dropped, so the time axis stays honest about how often nothing was found.
+    """
+
+    def __init__(self):
+        self.t_s = []
+        self.delay_samples = []
+        self.doppler_hz = []
+        self.snr_db = []
+        self.range_m = []
+        self.velocity_m_s = []
+        self.n_frames = 0
+        self.n_empty = 0
+
+    def push(self, t_s, detection):
+        self.n_frames += 1
+        if detection is None:
+            self.n_empty += 1
+            return self
+        self.t_s.append(float(t_s))
+        self.delay_samples.append(int(detection.delay_samples))
+        self.doppler_hz.append(float(detection.doppler_hz))
+        self.snr_db.append(float(detection.snr_db))
+        self.range_m.append(float(detection.range_m))
+        self.velocity_m_s.append(float(detection.velocity_m_s))
+        return self
+
+    def arrays(self):
+        """Parallel numpy arrays, the shape every plot and export wants."""
+        return {
+            "t_s": np.asarray(self.t_s, dtype=float),
+            "delay_samples": np.asarray(self.delay_samples, dtype=int),
+            "doppler_hz": np.asarray(self.doppler_hz, dtype=float),
+            "snr_db": np.asarray(self.snr_db, dtype=float),
+            "range_m": np.asarray(self.range_m, dtype=float),
+            "velocity_m_s": np.asarray(self.velocity_m_s, dtype=float),
+        }
+
+    def to_dict(self):
+        a = self.arrays()
+        return {
+            "n_frames": self.n_frames,
+            "n_detections": len(self.t_s),
+            "n_empty_frames": self.n_empty,
+            **{k: v.tolist() for k, v in a.items()},
+        }
+
+    def persistent_delay_bins(self, min_fraction=0.25):
+        """Delay bins that hold the peak in at least `min_fraction` of frames.
+
+        A bin that keeps winning is the signature of a fixed artifact, not a
+        target -- it is what a flat horizontal line on the delay-over-time
+        plot looks like in numbers. Returns [(delay_samples, fraction), ...]
+        worst first, so an unattributed recurring bin can be named rather
+        than rediscovered by eye every session.
+        """
+        if not self.delay_samples:
+            return []
+        bins, counts = np.unique(np.asarray(self.delay_samples), return_counts=True)
+        frac = counts / float(self.n_frames)
+        keep = frac >= min_fraction
+        order = np.argsort(-frac[keep])
+        return [(int(b), float(f)) for b, f in
+                zip(bins[keep][order], frac[keep][order])]
+
+    def summary(self):
+        if not self.t_s:
+            return f"no detections in {self.n_frames} frame(s)"
+        a = self.arrays()
+        out = (f"{len(self.t_s)} detection(s) in {self.n_frames} frame(s) "
+               f"({self.n_empty} empty); delay {a['delay_samples'].min()}-"
+               f"{a['delay_samples'].max()} samples, Doppler "
+               f"{a['doppler_hz'].min():+.0f}..{a['doppler_hz'].max():+.0f} Hz")
+        stuck = self.persistent_delay_bins()
+        if stuck:
+            worst = ", ".join(f"{b} ({f*100:.0f}%)" for b, f in stuck[:3])
+            out += f"; peak stuck at delay {worst} -- suspect fixed structure"
+        return out
+
+
 @dataclasses.dataclass
 class TrackVerdict:
     confirmed: bool
@@ -1376,6 +1618,101 @@ def run_self_tests(verbose=True):
            capture_roles(sidecar, 0).split(np.array([1]), np.array([3]))[0][0] ==
            LEGACY_ROLES.split(np.array([1]), np.array([3]))[0][0],
            "chan0 as reference mirrors LEGACY_ROLES.split")
+
+    # --- bistatic geometry for SHORT-RANGE targets (cars, later drones) ------
+    # Regression for the geometry trap: at 10 MSPS one delay bin is 30 m, so a
+    # car at a few hundred metres sits inside the aircraft preset's 3-bin
+    # direct-path mask and is erased before detection ever runs. Cars are a
+    # Doppler-resolved target class on this rig, not a range-resolved one.
+    _fs, _lo = 10e6, 1827.959e6
+    _check("one delay bin is 30 m of excess path at 10 MSPS",
+           abs(delay_bin_m(_fs) - 29.979) < 0.01, f"{delay_bin_m(_fs):.3f} m")
+    # zero_delay_bins=3 kills bins 0,1,2 -- everything under 3*30 = 90 m.
+    _mask_reach_m = 3 * delay_bin_m(_fs)
+    _check("the aircraft preset's zero-delay mask reaches out to ~90 m",
+           89.0 < _mask_reach_m < 91.0, f"{_mask_reach_m:.1f} m")
+    _check("a 60 m target falls inside that mask and is erased before detection",
+           int(60.0 / delay_bin_m(_fs)) < 3,
+           f"60 m = bin {int(60.0/delay_bin_m(_fs))}, masked by zero_delay_bins=3")
+    _check("the short-range preset leaves that same 60 m target eligible",
+           int(60.0 / delay_bin_m(_fs)) >= SHORT_RANGE_MASK_KWARGS["zero_delay_bins"],
+           f"bin {int(60.0/delay_bin_m(_fs))} vs mask of "
+           f"{SHORT_RANGE_MASK_KWARGS['zero_delay_bins']} bin")
+    _check("short-range preset keeps only the true direct-path bin",
+           SHORT_RANGE_MASK_KWARGS["zero_delay_bins"] == 1)
+    _fd30 = doppler_for_speed_hz(30 / 3.6, _lo)
+    _check("30 km/h clears the short-range Doppler notch",
+           _fd30 > SHORT_RANGE_MASK_KWARGS["zero_doppler_hz"],
+           f"{_fd30:.1f} Hz vs notch {SHORT_RANGE_MASK_KWARGS['zero_doppler_hz']:.0f} Hz")
+    _check("walking pace does NOT clear it (and the tools must not pretend otherwise)",
+           doppler_for_speed_hz(5 / 3.6, _lo) < SHORT_RANGE_MASK_KWARGS["zero_doppler_hz"],
+           f"{doppler_for_speed_hz(5/3.6, _lo):.1f} Hz")
+    _check("doppler_for_speed_hz and speed_for_doppler_m_s invert",
+           abs(speed_for_doppler_m_s(doppler_for_speed_hz(13.9, _lo), _lo) - 13.9) < 1e-9)
+    _check("min CIT to resolve 30 km/h is a few tens of ms",
+           0.02 < min_cit_for_speed_s(30 / 3.6, _lo) < 0.05,
+           f"{min_cit_for_speed_s(30/3.6, _lo)*1e3:.1f} ms")
+
+    # --- max-hold ------------------------------------------------------------
+    class _FakeCaf:
+        def __init__(self, mag):
+            self.magnitude = np.asarray(mag, dtype=float)
+            self.doppler_hz = np.array([-100.0, 0.0, 100.0])
+            self.delay_samples = np.arange(4)
+            self.fs = 10e6
+            self.cit_s = 0.02
+
+    mh = MaxHold()
+    mh.push(_FakeCaf(np.zeros((3, 4))))
+    a = np.zeros((3, 4)); a[0, 1] = 5.0            # transient, frame 2 only
+    mh.push(_FakeCaf(a))
+    b = np.zeros((3, 4)); b[2, 3] = 3.0            # transient, frame 3 only
+    mh.push(_FakeCaf(b))
+    _check("max-hold keeps the maximum of every frame, not the last",
+           mh.magnitude[0, 1] == 5.0 and mh.magnitude[2, 3] == 3.0,
+           f"held {mh.magnitude.max()} over {mh.n_frames} frames")
+    _check("max-hold counts frames", mh.n_frames == 3)
+    try:
+        mh.push(_FakeCaf(np.zeros((3, 5))))
+        _check("max-hold rejects a shape change", False)
+    except ValueError:
+        _check("max-hold rejects a shape change", True)
+    try:
+        MaxHold().db()
+        _check("empty max-hold refuses to produce dB", False)
+    except ValueError:
+        _check("empty max-hold refuses to produce dB", True)
+
+    # --- detection history ---------------------------------------------------
+    # The flat-line signature: a peak stuck in one delay bin frame after frame
+    # is fixed structure, which is exactly what the 2026-09-19 recurring bins
+    # looked like. A real target moves through bins instead.
+    hist = DetectionHistory()
+    for k in range(10):
+        hist.push(k * 0.1, Detection(delay_samples=222, doppler_hz=0.0, snr_db=9.0,
+                                     range_m=222 * delay_bin_m(_fs), velocity_m_s=0.0))
+    hist.push(1.0, None)
+    _check("detection history records empty frames as gaps, not drops",
+           hist.n_frames == 11 and hist.n_empty == 1 and len(hist.t_s) == 10,
+           hist.summary())
+    stuck = hist.persistent_delay_bins()
+    _check("a peak stuck in one delay bin is flagged as fixed structure",
+           stuck and stuck[0][0] == 222 and stuck[0][1] > 0.8,
+           f"{stuck}")
+
+    moving = DetectionHistory()
+    for k in range(10):
+        moving.push(k * 0.1, Detection(delay_samples=40 + k, doppler_hz=120.0 + 5 * k,
+                                       snr_db=8.0, range_m=(40 + k) * delay_bin_m(_fs),
+                                       velocity_m_s=10.0))
+    _check("a peak that walks through delay bins is NOT flagged",
+           moving.persistent_delay_bins() == [], f"{moving.persistent_delay_bins()}")
+    _arr = moving.arrays()
+    _check("detection history exports parallel arrays for plotting",
+           _arr["t_s"].shape == _arr["delay_samples"].shape == _arr["doppler_hz"].shape
+           and len(_arr["t_s"]) == 10)
+    _check("detection history round-trips to a JSON-safe dict",
+           json.loads(json.dumps(moving.to_dict()))["n_detections"] == 10)
 
     # --- correlation sign convention ----------------------------------------
     n, fs, d_true = 20000, 10e6, 41

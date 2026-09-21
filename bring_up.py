@@ -1618,6 +1618,77 @@ def cmd_capture(args):
 # Mode 8: analyze -- the validated processing chain, offline
 # =============================================================================
 
+def write_analysis_plots(capture_dir, maxhold, history, lo_hz):
+    """The two session-level views: max-hold surface, and detections over time.
+
+    Modelled on the displays 30hours/blah2 puts on its web front end, which
+    are the two that make a whole capture legible at a glance:
+
+      max-hold        -- transient noise flattens under an element-wise
+                         maximum while anything persistent accumulates, so the
+                         direct-path ridge, the zero-Doppler clutter line and
+                         the illuminator's self-ambiguity bins all light up.
+                         This is the picture of what the masks should be
+                         removing -- and of whether they are removing too much.
+      detections/time -- a real target draws a smooth continuous curve out of
+                         a field of uncorrelated false alarms; a fixed
+                         artifact draws a dead-flat horizontal line. It is the
+                         eyeball version of the TrackBeforeDetect test, and it
+                         shows the frames TBD rejected as well as the ones it
+                         kept.
+
+    Returns the list of paths written.
+    """
+    written = []
+
+    if maxhold.n_frames:
+        db = maxhold.db()
+        fig, ax = plt.subplots(figsize=(11, 6))
+        im = ax.pcolormesh(maxhold.range_m() / 1000.0, maxhold.doppler_hz, db,
+                           shading="nearest", cmap="viridis")
+        fig.colorbar(im, ax=ax, label="dB above median")
+        ax.set_xlabel("Bistatic excess path (km)")
+        ax.set_ylabel("Bistatic Doppler (Hz)")
+        ax.set_title(f"Max-hold delay-Doppler -- {maxhold.n_frames} frames "
+                     f"({os.path.basename(os.path.normpath(capture_dir))})")
+        secax = ax.secondary_yaxis(
+            "right",
+            functions=(lambda f: dsp.speed_for_doppler_m_s(f, lo_hz),
+                       lambda v: dsp.doppler_for_speed_hz(v, lo_hz)))
+        secax.set_ylabel("Radial speed (m/s, monostatic-equivalent)")
+        fig.tight_layout()
+        path = os.path.join(capture_dir, "maxhold.png")
+        fig.savefig(path, dpi=120)
+        plt.close(fig)
+        written.append(path)
+
+    a = history.arrays()
+    if len(a["t_s"]):
+        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(11, 8), sharex=True)
+        sc = ax1.scatter(a["t_s"], a["range_m"] / 1000.0, c=a["snr_db"],
+                         s=18, cmap="viridis")
+        fig.colorbar(sc, ax=ax1, label="SNR (dB)")
+        ax1.set_ylabel("Bistatic excess path (km)")
+        ax1.set_title("Detections over time -- a target curves, an artifact sits flat")
+        for d, frac in history.persistent_delay_bins():
+            ax1.axhline(d * dsp.C_M_S / maxhold.fs / 1000.0, color="crimson",
+                        lw=0.8, ls="--", alpha=0.7)
+            ax1.annotate(f"delay {d} ({frac*100:.0f}% of frames)",
+                         xy=(a["t_s"][0], d * dsp.C_M_S / maxhold.fs / 1000.0),
+                         fontsize=7, color="crimson", va="bottom")
+        ax2.scatter(a["t_s"], a["doppler_hz"], c=a["snr_db"], s=18, cmap="viridis")
+        ax2.axhline(0.0, color="0.4", lw=0.8)
+        ax2.set_ylabel("Bistatic Doppler (Hz)")
+        ax2.set_xlabel("Time into capture (s)")
+        fig.tight_layout()
+        path = os.path.join(capture_dir, "detections_over_time.png")
+        fig.savefig(path, dpi=120)
+        plt.close(fig)
+        written.append(path)
+
+    return written
+
+
 def cmd_analyze(args):
     """Run the full chain over a recorded capture. No radio needed.
 
@@ -1661,18 +1732,75 @@ def cmd_analyze(args):
                                   max_doppler_hz=args.max_doppler)
     prof, floor = dsp.self_ambiguity_profile(self_amb)
     hot = np.argsort(prof)[::-1][:8]
-    print(f"  {'delay':>7} {'level':>9}   verdict")
-    for d in sorted(hot):
-        verdict = "ILLUMINATOR SELF-STRUCTURE" if prof[d] > 10 else \
-                  ("elevated" if prof[d] > 6 else "ordinary")
-        print(f"  {d:7d} {prof[d]:+8.1f} dB   {verdict}")
-    print("  Any bin flagged ILLUMINATOR SELF-STRUCTURE is the transmitter's own waveform.")
-    print("  It is not clutter and not a target, and it is masked out below.")
+    print("  Any bin flagged ILLUMINATOR SELF-STRUCTURE is the transmitter's own waveform:")
+    print("  not clutter and not a target. Whether it is actually MASKED is a separate")
+    print("  question and is reported per-bin in the 'masked' column -- this table's")
+    print("  verdict is a fixed >10 dB level, while the mask uses a robust sigma test")
+    print("  over the measured distribution, and the two do not always agree. A bin")
+    print("  that reads ILLUMINATOR but masked=no still competes for the frame peak.")
 
     # --- per-frame chain ---------------------------------------------------
     tbd = dsp.TrackBeforeDetect(n_frames=max(4, n_frames), min_hits=max(3, n_frames // 2),
                                 snr_threshold_db=args.snr_threshold)
     tbd_scaled = False
+    maxhold = dsp.MaxHold()
+    _probe = dsp.process_frame(
+        ref, surv, fs, lo_hz,
+        cancel=None if args.cancel == "none" else args.cancel,
+        n_taps=args.taps, n_batches=args.batches,
+        max_delay_samples=args.max_delay, max_doppler_hz=args.max_doppler,
+        self_amb=None if args.no_self_ambiguity_mask else self_amb,
+        mask_kwargs=dict(dsp.SHORT_RANGE_MASK_KWARGS) if args.short_range else None,
+    )
+    _pm, _pd = _probe.mask.mask, _probe.caf.delay_samples
+    print(f"  {'delay':>7} {'level':>9}   {'masked':<8} verdict")
+    for d in sorted(hot):
+        verdict = "ILLUMINATOR SELF-STRUCTURE" if prof[d] > 10 else \
+                  ("elevated" if prof[d] > 6 else "ordinary")
+        _idx = np.where(_pd == d)[0]
+        if len(_idx):
+            _left = int(_pm[:, int(_idx[0])].sum())
+            _masked = "yes" if _left == 0 else f"no ({_left} left)"
+        else:
+            _masked = "n/a"
+        print(f"  {d:7d} {prof[d]:+8.1f} dB   {_masked:<8} {verdict}")
+    # Scan EVERY delay bin, not just the eight printed above: the leak that
+    # matters is precisely the bin strong enough to keep winning frames but not
+    # strong enough to reach the top of the table, so a top-N check cannot see
+    # it. Found this way on the 2026-09-19 capture: delay 29 reads +13.6 dB
+    # (illuminator by this table's >10 dB rule) yet keeps all 130 of its
+    # Doppler bins, and went on to take the peak in 38% of 150 frames.
+    _leaky = []
+    for _d in range(len(prof)):
+        if prof[_d] <= 10:
+            continue
+        _idx = np.where(_pd == _d)[0]
+        if len(_idx) and int(_pm[:, int(_idx[0])].sum()) > 0:
+            _leaky.append((int(_d), float(prof[_d])))
+    if _leaky:
+        _shown = ", ".join(f"{d} ({lvl:+.1f} dB)" for d, lvl in _leaky[:8])
+        _frac = len(_leaky) / max(1, len(prof))
+        print(f"  NOTE: {len(_leaky)} of {len(prof)} delay bins ({_frac*100:.0f}%) sit above this")
+        print(f"  table's fixed >10 dB verdict yet are not masked: {_shown}"
+              f"{' ...' if len(_leaky) > 8 else ''}")
+        if _frac > 0.2:
+            print("  At this fraction the >10 dB LABEL is the miscalibrated one, not the mask.")
+            print("  A broad elevated shoulder near low delay is the direct path's ambiguity")
+            print("  skirt: real illuminator structure, but spread over many bins rather than")
+            print("  spiking, so a robust OUTLIER test correctly declines to call it a spike.")
+            print("  Masking it all would cost a large slice of the delay axis for little")
+            print("  gain -- this is how the 73%-masked defaults happened. Read it as: peaks")
+            print("  landing in this shoulder are low-confidence, not that the mask is broken.")
+        else:
+            print("  These compete for the frame peak. Check them on the detections-over-time")
+            print("  plot: a bin winning a large fraction of frames is structure, not a target.")
+    history = dsp.DetectionHistory()
+    mask_kwargs = dict(dsp.SHORT_RANGE_MASK_KWARGS) if args.short_range else None
+    if args.short_range:
+        print("\nSHORT-RANGE mode (cars / drones, not aircraft):")
+        print(dsp.short_range_report(fs, lo_hz))
+        print("  Detection here rests on the Doppler axis, not range -- at this sample")
+        print("  rate a car is inside the first delay bin or two.")
     print(f"\nPer-frame chain (cancellation: {args.cancel}):")
     print(f"  {'#':>3} {'coh':>6} {'cancel':>8} {'delay':>7} {'doppler':>9} {'snr':>7}  track")
     rows = []
@@ -1686,6 +1814,7 @@ def cmd_analyze(args):
             n_taps=args.taps, n_batches=args.batches,
             max_delay_samples=args.max_delay, max_doppler_hz=args.max_doppler,
             self_amb=None if args.no_self_ambiguity_mask else self_amb,
+            mask_kwargs=mask_kwargs,
         )
         if not tbd_scaled:
             tbd.scale_to(fr.caf)          # smoothness limits from the real search span
@@ -1699,6 +1828,8 @@ def cmd_analyze(args):
         else:
             print(f"  {i:3d} {fr.coherence.value:6.3f} {canc} "
                   f"{'-':>7} {'-':>9} {'-':>7}  -")
+        maxhold.push(fr.caf)
+        history.push(i * frame / fs, fr.detection)
         rows.append({
             "frame": i, "coherence": fr.coherence.value,
             "cancellation_db": fr.cancellation.cancellation_db if fr.cancellation else None,
@@ -1720,6 +1851,29 @@ def cmd_analyze(args):
         print("  LTE's own structure and static multipath both produce them. A detection")
         print("  requires persistence AND smooth movement across frames.")
     print("=" * 70)
+
+    print()
+    print(f"  {maxhold.summary()}")
+    print(f"  {history.summary()}")
+    stuck = history.persistent_delay_bins()
+    if stuck:
+        print("  A peak that never leaves one delay bin is fixed structure, not a target.")
+        print("  Cross-check these against the self-ambiguity table above; a bin that is")
+        print("  hot there is the illuminator, and one that is not is still unexplained.")
+
+    if not args.no_plots:
+        try:
+            paths = write_analysis_plots(args.capture, maxhold, history, lo_hz)
+            for pth in paths:
+                print(f"Saved: {pth}")
+        except Exception as e:  # noqa: BLE001
+            print(f"  (plots skipped: {type(e).__name__}: {e})")
+
+    det_out = os.path.join(args.capture, "detections.json")
+    with open(det_out, "w") as f:
+        json.dump({"capture": args.capture, "lo_hz": lo_hz, "fs": fs,
+                   **history.to_dict()}, f, indent=2)
+    print(f"Saved: {det_out}")
 
     out = os.path.join(args.capture, "analysis_results.json")
     with open(out, "w") as f:
@@ -1956,6 +2110,15 @@ def build_parser():
     an.add_argument("--no-self-ambiguity-mask", action="store_true",
                      help="disable self-ambiguity masking (field report rec 3) -- for "
                           "comparison against how the 2026-09-19 analysis was run")
+    an.add_argument("--short-range", action="store_true",
+                     help="target cars/drones, not aircraft. At 10 MSPS one delay bin is "
+                          "30 m, so a short-range target sits inside the default 3-bin "
+                          "direct-path mask and is erased before detection runs. This "
+                          "keeps only the true direct-path bin and widens the "
+                          "zero-Doppler notch instead -- detection then rests on the "
+                          "Doppler axis, where 30 km/h sits at ~102 Hz against a 45 Hz notch")
+    an.add_argument("--no-plots", action="store_true",
+                     help="skip writing maxhold.png / detections_over_time.png")
 
     return p
 
