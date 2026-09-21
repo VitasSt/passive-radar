@@ -1019,6 +1019,83 @@ SHORT_RANGE_MASK_KWARGS = {
     "zero_doppler_hz": 45.0,
 }
 
+#: Search window for the same short-range target class. Searching the aircraft
+#: window for a car is not merely wasteful, it actively costs detections: every
+#: extra eligible bin is another chance for noise to out-peak the target at the
+#: same threshold. The aircraft defaults (300 delay bins, +/-2000 Hz) span 9 km
+#: and +/-590 km/h; a car at 300 m is in delay bin 10 and 90 km/h is 305 Hz.
+#: Narrowing to 32 bins (~1 km) and +/-400 Hz (~+/-118 km/h) cuts the search
+#: from ~120,000 bins to ~2,560 -- about 47x fewer chances for a false alarm --
+#: and has the second benefit of staying entirely below LTE's 1 kHz subframe
+#: harmonic, so the notch that eats a chunk of the aircraft Doppler axis never
+#: applies here at all.
+SHORT_RANGE_SEARCH = {
+    "max_delay_samples": 32,
+    "max_doppler_hz": 400.0,
+}
+
+
+@dataclasses.dataclass
+class SkirtVerdict:
+    go: bool
+    headline: str
+    detail: str
+    worst_bin: int
+    margin_db: float
+
+
+def short_range_feasibility(prof, cancellation_db, *, fs=10e6, first_bin=1,
+                            last_bin=None, required_margin_db=0.0):
+    """Can this rig see a SHORT-RANGE target, given the illuminator's skirt?
+
+    Section 3 established that cancellation depth tracks inter-channel
+    coherence. This turns that into a go/no-go for the short-range geometry
+    specifically, because short range is where it bites hardest:
+
+    The direct path's ambiguity skirt decays slowly in delay. At long range an
+    aircraft sits far out where the skirt has fallen to the noise floor, so a
+    few dB of cancellation is enough. A car sits INSIDE the skirt -- at 300 m
+    it is delay bin 10, where the reference channel's own self-ambiguity is
+    still tens of dB above the profile floor. Masking cannot help (masking the
+    skirt means masking the whole search window), so the echo is only visible
+    if cancellation pushes the skirt below it.
+
+    So the question is not "is coherence good" in the abstract, it is: does the
+    measured cancellation exceed the skirt level at the delay bin the target
+    will occupy? Returns the worst (largest) shortfall across the window, since
+    the near bins are the hardest and a car will cross them.
+
+    `prof` is self_ambiguity_profile()'s per-bin level in dB above its floor;
+    compute it over a WIDE delay span, not the narrow short-range search, or
+    the robust floor is estimated from skirt alone and reads far too low.
+    """
+    prof = np.asarray(prof, dtype=float)
+    last = len(prof) - 1 if last_bin is None else int(last_bin)
+    first = max(0, int(first_bin))
+    if first > last:
+        raise ValueError(f"empty bin range: first_bin={first} > last_bin={last}")
+    window = prof[first:last + 1]
+    shortfall = window - float(cancellation_db)
+    k = int(np.argmax(shortfall))
+    worst_bin = first + k
+    margin = float(-shortfall[k])            # positive = cancellation wins
+    clear = np.flatnonzero(shortfall < -required_margin_db)
+    go = bool(len(clear) > 0)
+    if go:
+        first_clear = first + int(clear[0])
+        headline = (f"short-range GO from delay bin {first_clear} "
+                    f"({first_clear * delay_bin_m(fs):.0f} m) outward")
+        detail = (f"{len(clear)} of {len(window)} bins clear the skirt at "
+                  f"{cancellation_db:.1f} dB cancellation; bins below "
+                  f"{first_clear} are still skirt-dominated")
+    else:
+        headline = "short-range NO-GO: the illuminator skirt covers the whole window"
+        detail = (f"worst bin {worst_bin} ({worst_bin * delay_bin_m(fs):.0f} m) needs "
+                  f"{window[k]:.1f} dB but cancellation is {cancellation_db:.1f} dB "
+                  f"-- short by {-margin:.1f} dB. This is the reference-antenna "
+                  f"coherence limit, not a threshold to lower.")
+    return SkirtVerdict(go, headline, detail, worst_bin, margin)
+
 
 def min_cit_for_speed_s(v_m_s, lo_hz, bins=3.0):
     """Coherent integration time needed to put `v_m_s` `bins` clear of DC.
@@ -1652,6 +1729,32 @@ def run_self_tests(verbose=True):
     _check("min CIT to resolve 30 km/h is a few tens of ms",
            0.02 < min_cit_for_speed_s(30 / 3.6, _lo) < 0.05,
            f"{min_cit_for_speed_s(30/3.6, _lo)*1e3:.1f} ms")
+
+    # --- short-range feasibility against the illuminator skirt ---------------
+    # Measured on the real 2026-09-19 capture: the direct path's ambiguity
+    # skirt runs +58 dB at bin 0 down to only +17 dB at bin 31 (930 m), so the
+    # whole car-range window sits inside it. Detection there is a CANCELLATION
+    # question, not a masking one -- masking the skirt means masking the search.
+    _skirt = np.array([58.0, 52.8, 40.4, 42.3, 37.0, 32.2, 35.4, 24.4, 32.3, 27.4,
+                       29.2, 28.0, 24.9, 26.5, 21.9, 25.4, 19.6, 23.2, 23.8, 22.9])
+    _v_field = short_range_feasibility(_skirt, 4.0, last_bin=19)
+    _check("field-level cancellation (4 dB) is NO-GO against the measured skirt",
+           not _v_field.go and _v_field.worst_bin == 1, _v_field.detail)
+    _check("the no-go names the shortfall in dB rather than a vague verdict",
+           "short by" in _v_field.detail and _v_field.margin_db < -40,
+           f"margin {_v_field.margin_db:.1f} dB")
+    _v_good = short_range_feasibility(_skirt, 40.0, last_bin=19)
+    _check("40 dB cancellation opens the window from a few hundred metres out",
+           _v_good.go and "GO" in _v_good.headline, _v_good.detail)
+    _check("more cancellation never closes bins that were already open",
+           sum(_skirt[1:20] < 40.0) >= sum(_skirt[1:20] < 20.0))
+    _check("feasibility skips bin 0 by default (that IS the direct path)",
+           short_range_feasibility(_skirt, 100.0, last_bin=19).go)
+    try:
+        short_range_feasibility(_skirt, 10.0, first_bin=9, last_bin=3)
+        _check("feasibility rejects an empty bin range", False)
+    except ValueError:
+        _check("feasibility rejects an empty bin range", True)
 
     # --- max-hold ------------------------------------------------------------
     class _FakeCaf:

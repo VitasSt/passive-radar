@@ -47,6 +47,10 @@ Each step gates the next. Don't skip to capturing.
 doctor -> sweep -> gains -> mapping -> coherence -> monitor -> capture -> analyze / static
 ```
 
+For a **car or drone** trial, add `--short-range` to `analyze` and read
+section 6b first -- the aircraft defaults erase short-range targets, and the
+go/no-go there says whether the trial can succeed at all.
+
 `sweep` and `gains` save what they find to `captures/session.json`; every
 later command reads it. After those two, most commands need no arguments at
 all. An explicit flag always overrides the saved value.
@@ -300,6 +304,60 @@ Chunked under exFAT's 4 GB file limit automatically.
 
 ---
 
+## 6b. Cars and drones: `--short-range` -- READ BEFORE A CAR TRIAL
+
+The target class changed on 2026-09-21 from aircraft to short range (cars now,
+drones later). That is a geometry change, not a preference, and the defaults do
+not carry over:
+
+- **One delay bin is 30 m** of excess bistatic path at 10 MSPS. The aircraft
+  preset masks the first 3 bins (90 m), which erases a short-range target
+  before detection runs.
+- Cars are **not range-resolved** by this rig. They are **Doppler-resolved**:
+  30 km/h is ~102 Hz, well clear of the clutter notch. Below **~13 km/h** a
+  target is inside the notch and cannot be seen this way at all. Walking pace
+  (5 km/h, 17 Hz) is unreachable.
+- `--short-range` narrows the search from 300 bins / +/-2000 Hz to 32 bins
+  (1 km) / +/-400 Hz. That is ~47x fewer bins for noise to out-peak the target,
+  and it stays entirely below LTE's 1 kHz subframe harmonic.
+
+```bash
+python3 bring_up.py analyze captures/<capture> --short-range
+```
+
+### The go/no-go that matters, and it is not coherence
+
+`analyze --short-range` prints a **SHORT-RANGE GO/NO-GO** before processing.
+Read it and believe it.
+
+The direct path's ambiguity skirt decays slowly in delay. An aircraft sits far
+enough out that the skirt has fallen to the noise floor. **A car sits inside
+it.** Measured on the real 2026-09-19 reference channel, the skirt runs +58 dB
+at bin 0 down to only +17 dB at bin 31 (930 m) -- every bin in car range is
+skirt-dominated. Masking cannot help, because masking the skirt means masking
+the entire search window. The echo is visible only if **cancellation pushes the
+skirt below it**.
+
+At the 2026-09-19 site that check reads:
+
+```
+SHORT-RANGE NO-GO: the illuminator skirt covers the whole window
+  worst bin 1 (30 m) needs 52.8 dB but cancellation is 4.6 dB -- short by 48.2 dB.
+```
+
+For reference, what different cancellation depths would buy:
+
+| cancellation | cars visible from |
+|---|---|
+| ~4 dB (today) | nowhere in the window |
+| 20 dB | 480 m outward |
+| 40 dB | 120 m outward |
+
+Cancellation tracks inter-channel coherence (report section 3), so this is the
+**reference-antenna problem measured at the geometry that makes it worst**. A
+car trial before that antenna is improved will produce a NO-GO and no
+detections. Do not lower a threshold to make it pass.
+
 ## 7. `analyze` -- the processing chain, offline
 
 ```bash
@@ -330,6 +388,22 @@ Note that `analyze` will never confirm a *stationary* target -- track-before-
 detect requires movement by design. For a static target use `static`, below.
 
 ---
+
+### New outputs from `analyze` (2026-09-21)
+
+Every `analyze` run now also writes, into the capture directory:
+
+- `maxhold.png` -- max-hold delay-Doppler. Transient noise flattens under an
+  element-wise maximum; persistent structure accumulates. This is the picture
+  of what the masks should be removing, and of whether they remove too much.
+- `detections_over_time.png` -- per-frame peak vs time. **A real target draws
+  a smooth curve; a fixed artifact draws a dead-flat horizontal line.** Bins
+  that win a large fraction of frames are annotated in red.
+- `detections.json` -- parallel arrays (delay/doppler/snr/time) for plotting
+  elsewhere.
+
+`--no-plots` skips the PNGs. These are the single most useful thing to look at
+after a trial: check the flat lines before believing any detection.
 
 ## 8. `static` -- the stationary-target test
 

@@ -1714,6 +1714,16 @@ def cmd_analyze(args):
     total = int(meta["total_samples"])
     roles = dsp.capture_roles(meta, args.ref_chan)
 
+    # Resolve the search window. An explicit flag always wins; otherwise
+    # --short-range narrows it, because searching the 9 km / +/-590 km/h
+    # aircraft window for a car costs detections rather than just time.
+    if args.max_delay is None:
+        args.max_delay = (dsp.SHORT_RANGE_SEARCH["max_delay_samples"]
+                          if args.short_range else 300)
+    if args.max_doppler is None:
+        args.max_doppler = (dsp.SHORT_RANGE_SEARCH["max_doppler_hz"]
+                            if args.short_range else 2000.0)
+
     frame = int(args.frame_samples)
     n_frames = min(int(args.frames), max(1, total // frame))
     print(f"  {total:,} samples ({total / fs:.1f} s) at {fs / 1e6:.3f} MSPS, LO {lo_hz / 1e6:.3f} MHz")
@@ -1731,6 +1741,15 @@ def cmd_analyze(args):
     self_amb = dsp.self_ambiguity(ref, fs, max_delay_samples=args.max_delay,
                                   max_doppler_hz=args.max_doppler)
     prof, floor = dsp.self_ambiguity_profile(self_amb)
+    # The masking profile must match the CAF geometry, but a NARROW search
+    # window makes the robust floor useless: inside 32 bins everything is
+    # skirt, so "median + N sigma" finds no outlier and masks nothing. Profile
+    # the skirt separately over a wide span for the feasibility verdict.
+    wide_prof = prof
+    if args.max_delay < 300:
+        _wide = dsp.self_ambiguity(ref, fs, max_delay_samples=300,
+                                   max_doppler_hz=args.max_doppler)
+        wide_prof, _ = dsp.self_ambiguity_profile(_wide)
     hot = np.argsort(prof)[::-1][:8]
     print("  Any bin flagged ILLUMINATOR SELF-STRUCTURE is the transmitter's own waveform:")
     print("  not clutter and not a target. Whether it is actually MASKED is a separate")
@@ -1801,6 +1820,25 @@ def cmd_analyze(args):
         print(dsp.short_range_report(fs, lo_hz))
         print("  Detection here rests on the Doppler axis, not range -- at this sample")
         print("  rate a car is inside the first delay bin or two.")
+        print(f"  search window     = {args.max_delay} delay bins "
+              f"({args.max_delay * dsp.delay_bin_m(fs) / 1000:.1f} km), "
+              f"+/-{args.max_doppler:.0f} Hz "
+              f"(+/-{dsp.speed_for_doppler_m_s(args.max_doppler, lo_hz) * 3.6:.0f} km/h)")
+        print("  Narrower than the aircraft window on purpose: every extra eligible bin is")
+        print("  another chance for noise to out-peak the target at the same threshold.")
+        _canc0 = _probe.cancellation.cancellation_db if _probe.cancellation else 0.0
+        _feas = dsp.short_range_feasibility(wide_prof, _canc0, fs=fs,
+                                            last_bin=args.max_delay - 1)
+        print()
+        print(f"  SHORT-RANGE GO/NO-GO: {_feas.headline}")
+        print(f"    {_feas.detail}")
+        if not _feas.go:
+            print("    A short-range target sits INSIDE the direct path's ambiguity skirt.")
+            print("    Masking cannot help -- masking the skirt means masking the search --")
+            print("    so the echo is visible only if cancellation pushes the skirt below")
+            print("    it. Cancellation tracks inter-channel coherence (report section 3),")
+            print("    so this is the reference-antenna problem, measured at the geometry")
+            print("    that makes it worst. Fix the antenna before spending a field day.")
     print(f"\nPer-frame chain (cancellation: {args.cancel}):")
     print(f"  {'#':>3} {'coh':>6} {'cancel':>8} {'delay':>7} {'doppler':>9} {'snr':>7}  track")
     rows = []
@@ -2091,8 +2129,10 @@ def build_parser():
                      help="clutter cancellation method")
     an.add_argument("--taps", type=int, default=64, help="ECA-B delay taps")
     an.add_argument("--batches", type=int, default=8, help="ECA-B batches")
-    an.add_argument("--max-delay", type=int, default=300, help="delay bins to search")
-    an.add_argument("--max-doppler", type=float, default=2000.0, help="Doppler half-span, Hz")
+    an.add_argument("--max-delay", type=int, default=None,
+                     help="delay bins to search (default: 300, or 32 with --short-range)")
+    an.add_argument("--max-doppler", type=float, default=None,
+                     help="Doppler half-span, Hz (default: 2000, or 400 with --short-range)")
     an.add_argument("--snr-threshold", type=float, default=10.0,
                      help="per-frame SNR a peak must exceed to count toward a track")
     stt = sub.add_parser("static",
