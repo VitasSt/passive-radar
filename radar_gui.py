@@ -1847,6 +1847,8 @@ class LiveStreamWorker(threading.Thread):
                 max_delay_samples=p["max_delay_samples"],
                 max_doppler_hz=p["max_doppler_hz"],
                 self_amb=self.self_amb,
+                mask_kwargs=(dict(dsp.SHORT_RANGE_MASK_KWARGS)
+                             if p.get("short_range") else None),
             )
             self._put_latest(self.caf_q, frame)
 
@@ -2095,6 +2097,21 @@ class LiveRadarTab(ttk.Frame):
         field(controls, "Max Doppler (Hz):", "max_doppler_hz", 2000)
         field(controls, "Max delay (samples):", "max_delay_samples", 300)
 
+        # Short range (cars, drones) is not a tuning preference -- it is a
+        # different geometry. At 10 MSPS one delay bin is 30 m, so the aircraft
+        # preset's 3-bin direct-path mask erases a short-range target outright,
+        # and the 300-bin / +/-2000 Hz window searches 47x more bins than a car
+        # can occupy. Ticking this rewrites both fields and switches the mask.
+        self.short_range_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(controls, text="Short range (car/drone)",
+                        variable=self.short_range_var,
+                        command=self._on_short_range_toggle).pack(side="left", padx=(12, 0))
+
+        self.short_range_note = ttk.Label(self, text="", foreground="#a8660d",
+                                          wraplength=900, justify="left",
+                                          padding=(10, 2))
+        self.short_range_note.pack(fill="x")
+
         cancel_row = ttk.Frame(self, padding=(8, 0))
         cancel_row.pack(fill="x")
         ttk.Label(cancel_row, text="Clutter cancellation:").pack(side="left")
@@ -2121,6 +2138,43 @@ class LiveRadarTab(ttk.Frame):
         nb.add(self.waterfall_panel, text="Waterfall")
         nb.add(self.rd_panel, text="Range-Doppler")
 
+    def _on_short_range_toggle(self):
+        """Rewrite the search fields so what is applied is what is displayed.
+
+        The fields stay editable -- this sets a starting point, it does not
+        lock them -- but leaving the aircraft numbers visible while silently
+        applying short-range ones would be the kind of mismatch between the
+        printed and the actual settings this project keeps getting bitten by.
+        """
+        g = self.param_vars
+        if self.short_range_var.get():
+            self._saved_search = (g["max_doppler_hz"].get(), g["max_delay_samples"].get())
+            g["max_doppler_hz"].set(str(int(dsp.SHORT_RANGE_SEARCH["max_doppler_hz"])))
+            g["max_delay_samples"].set(str(int(dsp.SHORT_RANGE_SEARCH["max_delay_samples"])))
+        else:
+            saved = getattr(self, "_saved_search", ("2000", "300"))
+            g["max_doppler_hz"].set(saved[0])
+            g["max_delay_samples"].set(saved[1])
+        self._refresh_short_range_note()
+
+    def _refresh_short_range_note(self):
+        """Say plainly what this geometry can and cannot see, in km/h."""
+        if not hasattr(self, "short_range_note"):
+            return
+        if not self.short_range_var.get():
+            self.short_range_note.config(text="")
+            return
+        lo = float(self.cfg.applied.get("lo_hz", DEFAULT_LO_HZ))
+        notch = dsp.SHORT_RANGE_MASK_KWARGS["zero_doppler_hz"]
+        floor_kmh = dsp.speed_for_doppler_m_s(notch, lo) * 3.6
+        self.short_range_note.config(
+            text=(f"Short range: 1 delay bin = {dsp.delay_bin_m(self.cfg.applied.get('sample_rate_hz', 10e6)):.0f} m; "
+                  f"targets slower than {floor_kmh:.0f} km/h are inside the "
+                  f"{notch:.0f} Hz clutter notch and cannot be seen. "
+                  f"Park the target AWAY from the illuminator direction: "
+                  f"backscatter doubles excess path and drops it further down "
+                  f"the ambiguity skirt."))
+
     def _read_params(self):
         g = self.param_vars
         # No n_doppler field any more: the CAF's Doppler grid is an FFT of the
@@ -2135,6 +2189,7 @@ class LiveRadarTab(ttk.Frame):
             taps=int(g["taps"].get()),
             batches=int(g["batches"].get()),
             wf_nperseg=256,
+            short_range=bool(self.short_range_var.get()),
         )
 
     def on_start(self):

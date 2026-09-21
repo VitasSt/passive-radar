@@ -325,6 +325,27 @@ not carry over:
 python3 bring_up.py analyze captures/<capture> --short-range
 ```
 
+In the GUI: **Live Radar tab → "Short range (car/drone)"**. It rewrites the
+Max Doppler and Max delay fields so what is shown is what is applied, and
+restores the aircraft values when unticked.
+
+### Where to park the car
+
+Both antennas are on one tripod, so the bistatic geometry depends only on
+where the *target* is relative to the illuminator. Excess path is
+`R*(1 - cos θ)` — zero at forward scatter, **2R at backscatter**:
+
+| target at | θ=60° | θ=90° | θ=180° |
+|---|---|---|---|
+| 50 m | bin 0 | bin 1 | bin 3 |
+| 100 m | bin 1 | bin 3 | bin 6 |
+| 200 m | bin 3 | bin 6 | bin 13 |
+
+Further out in delay is further **down** the illuminator's ambiguity skirt.
+The same car at 100 m sits on +52.8 dB of skirt at θ=60° but +35.4 dB at
+θ=180° — about 17 dB, free. **Drive the target away from the illuminator
+direction**, with the receiver between the illuminator and the target.
+
 ### The go/no-go that matters, and it is not coherence
 
 `analyze --short-range` prints a **SHORT-RANGE GO/NO-GO** before processing.

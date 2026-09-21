@@ -983,6 +983,45 @@ def delay_bin_m(fs):
     return C_M_S / float(fs)
 
 
+def bistatic_excess_path_m(target_range_m, theta_deg):
+    """Excess bistatic path for a target at `target_range_m` from the receiver.
+
+    `theta_deg` is the angle AT THE TARGET between the direction to the
+    illuminator and the direction to the receiver: 0 deg means the target sits
+    on the line from the illuminator to the receiver (forward scatter), 180 deg
+    means the receiver is between the illuminator and the target (backscatter).
+
+    For a distant illuminator the transmitter-receiver baseline cancels and the
+    excess path is R * (1 - cos(theta)), from 0 at forward scatter to 2R at
+    backscatter. This matters a lot at short range: it is the one free lever on
+    where a target lands in delay. The same car at 100 m sits in delay bin 1 at
+    theta=60 deg but bin 6 at theta=180 deg -- and on this rig's measured
+    ambiguity skirt that is the difference between +52.8 dB and +35.4 dB of
+    structure to cancel through.
+
+    Both antennas being on one tripod is what makes this clean: the
+    transmitter-receiver baseline is shared, so the geometry depends only on
+    where the target is relative to the illuminator direction, not on any
+    separation between the two antennas.
+    """
+    r = np.asarray(target_range_m, dtype=float)
+    return r * (1.0 - np.cos(np.radians(np.asarray(theta_deg, dtype=float))))
+
+
+def best_target_placement(target_range_m, fs=10e6):
+    """Delay bin a short-range target lands in, across placement angles.
+
+    Returns [(theta_deg, excess_m, delay_bin), ...]. Use it to choose where to
+    drive the car: further out in delay is further down the illuminator's
+    ambiguity skirt, which is the thing that has to be cancelled through.
+    """
+    out = []
+    for theta in (30.0, 60.0, 90.0, 135.0, 180.0):
+        ex = float(bistatic_excess_path_m(target_range_m, theta))
+        out.append((theta, ex, int(ex / delay_bin_m(fs))))
+    return out
+
+
 def doppler_for_speed_hz(v_m_s, lo_hz):
     """Maximum bistatic Doppler for a target closing at `v_m_s`, Hz.
 
@@ -1127,6 +1166,16 @@ def short_range_report(fs, lo_hz, speeds_kmh=(10, 20, 30, 50, 90)):
         ok = "passes notch" if fd > notch else "INSIDE NOTCH -- invisible"
         lines.append(f"  {kmh:3d} km/h -> {fd:6.1f} Hz max Doppler, CIT >= "
                      f"{min_cit_for_speed_s(kmh/3.6, lo_hz)*1e3:5.1f} ms   {ok}")
+    lines.append("  where to put the target (excess path = R*(1-cos theta), "
+                 "theta measured at the target")
+    lines.append("  between the illuminator direction and the receiver):")
+    for R in (50, 100, 200):
+        cells = "  ".join(f"{int(t):3d}deg:bin{b:<3d}"
+                          for t, _ex, b in best_target_placement(R, fs=fs))
+        lines.append(f"    R={R:3d} m   {cells}")
+    lines.append("  Further out in delay is further DOWN the illuminator's ambiguity")
+    lines.append("  skirt, so drive the target AWAY from the illuminator direction:")
+    lines.append("  backscatter doubles excess path for the same physical range.")
     return "\n".join(lines)
 
 
@@ -1729,6 +1778,28 @@ def run_self_tests(verbose=True):
     _check("min CIT to resolve 30 km/h is a few tens of ms",
            0.02 < min_cit_for_speed_s(30 / 3.6, _lo) < 0.05,
            f"{min_cit_for_speed_s(30/3.6, _lo)*1e3:.1f} ms")
+
+    # --- bistatic placement geometry (both antennas on one tripod) -----------
+    # The one free lever at short range: excess path is R*(1-cos(theta)), so
+    # WHERE the target is relative to the illuminator decides which delay bin
+    # it lands in, and therefore how much ambiguity skirt has to be cancelled.
+    _check("forward scatter gives ~zero excess path (target on the TX-RX line)",
+           abs(float(bistatic_excess_path_m(100.0, 0.0))) < 1e-9)
+    _check("backscatter gives twice the target range",
+           abs(float(bistatic_excess_path_m(100.0, 180.0)) - 200.0) < 1e-9,
+           f"{float(bistatic_excess_path_m(100.0, 180.0)):.1f} m")
+    _check("broadside (90 deg) gives exactly the target range",
+           abs(float(bistatic_excess_path_m(100.0, 90.0)) - 100.0) < 1e-9)
+    _check("excess path increases monotonically with theta",
+           all(float(bistatic_excess_path_m(100.0, a)) <
+               float(bistatic_excess_path_m(100.0, b))
+               for a, b in zip((0, 30, 60, 90, 135), (30, 60, 90, 135, 180))))
+    _place = best_target_placement(100.0, fs=_fs)
+    _check("placement table moves a 100 m car from delay bin 0 to bin 6",
+           _place[0][2] == 0 and _place[-1][2] == 6,
+           f"theta 30 -> bin {_place[0][2]}, theta 180 -> bin {_place[-1][2]}")
+    _check("placement is array-safe for plotting",
+           bistatic_excess_path_m(np.array([50.0, 100.0]), 180.0).shape == (2,))
 
     # --- short-range feasibility against the illuminator skirt ---------------
     # Measured on the real 2026-09-19 capture: the direct path's ambiguity
