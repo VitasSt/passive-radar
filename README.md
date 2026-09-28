@@ -22,7 +22,10 @@ The files that matter:
 - `test_live.py` -- drives the Live Radar tab against the simulator with a
   simulated car: tracking, recording, burst capture, replay.
 - `field_day.command` -- double-click launcher: runs `doctor`, then the GUI
-  with the conda interpreter (the only one that can talk to the board).
+  with the conda interpreter (the only one that can talk to the board),
+  keeping the Mac awake.
+- `FIELD_GUIDE.md` -- **the one-page usage guide.** Also shown first in the
+  GUI's Guide tab. Start there on a field day.
 
 ---
 
@@ -96,9 +99,12 @@ final step, so aborting partway leaves your previous settings intact.
 ### Launch
 
 Double-click `field_day.command` (or `./field_day.command`). It runs
-`doctor`, then the GUI **with the conda interpreter**. Plain `python3
-radar_gui.py` also opens the GUI, but it cannot reach the board; Start Live
-then says so instead of hanging.
+`doctor`, prints the network fix if the board does not answer, then starts
+the GUI **with the conda interpreter** under `caffeinate` (so the Mac does
+not sleep mid-session). Plain `python3 radar_gui.py` also opens the GUI, but
+it cannot reach the board; Start Live then says so instead of hanging.
+`FIELD_GUIDE.md` (also the first thing in the Guide tab) is the short
+version of this section.
 
 ### What the Live Radar tab shows
 
@@ -116,10 +122,12 @@ then says so instead of hanging.
   track is an estimate, not a detection.** On the real 2026-09-19 capture it
   briefly "confirms" through illuminator structure at delay 16, and TBD
   correctly does not.
-- **Coherence meter**, as before: the go/no-go gate.
+- **Coherence meter**, as before: the go/no-go gate. Under it, a **TARGET
+  row** shows the detector verdict and Kalman state from every view. Only
+  the visible plot is redrawn, which keeps the buttons responsive.
 
-Tick **Short range (car/drone)** for cars. Besides the search window it now
-caps ECA-B batches (1 for a 500 k frame, 2 for 1 M). With the old 8
+**Short range (car/drone)** is on by default (untick for the aircraft
+window). Besides the search window it caps ECA-B batches (1 for a 500 k frame, 2 for 1 M). With the old 8
 batches, a car at +55 Hz lost 9 dB and showed a *mirror image at −101 Hz*,
 i.e. closing looked like receding. Fewer batches cost only 0.1–0.35 dB of
 cancellation on real data.
@@ -136,15 +144,19 @@ cancellation on real data.
 | `session_meta.json` | settings, radio readback, channel roles, `git describe` |
 | `maxhold.npz` | max-hold CAF over the session |
 
-- **Mark / Target IN / Target OUT** (or type a note + Enter) timestamps what
-  is happening. Use them: the 2026-09-20 static result is still open because
+- **Mark / Target IN / Target OUT** (or type a note + Enter; shortcuts
+  Cmd+K / Cmd+I / Cmd+O, burst Cmd+B) timestamps what is happening. Use them: the 2026-09-20 static result is still open because
   its event window had to be guessed.
 - **Burst capture** pauses the display and streams N seconds **contiguous**
   to `captures/burst_<label>_<stamp>/`. Marks made during it go into its
   sidecar with capture-relative times, ready for `static --event-start`.
   Use a burst whenever you want analysable data, e.g. during every car pass.
-- Budget: live recording ≈ 4 MB per frame (~20 GB/hour); a 10 s burst is
-  800 MB. `doctor` prints free space; the status line shows it live.
+- Budget: live recording ≈ 4 MB per frame (~20 GB/hour at ~1.5 frames/s,
+  more if it runs faster); a 10 s burst is 800 MB. `doctor` prints free
+  space and the status line shows it live. Raw I/Q recording switches itself
+  off below 5 GB free; bursts refuse cleanly rather than half-writing.
+- A capture error (a dropped link, as on 2026-09-19) **reconnects** up to 3
+  times and is logged in `events.jsonl`, instead of ending the session.
 
 ### Run order for today
 

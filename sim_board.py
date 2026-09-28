@@ -75,6 +75,7 @@ class SimRadio:
         self.surv_extra_noise = 0.85   # how decorrelated it gets when turned away
         self.surv_noise = 0.0          # independent receiver noise on surveillance
         self.target = None             # set by add_target()
+        self.fail_rx = 0               # next N rx() calls raise, like a dropped link
 
         self._cache_key = None
         self._cache = None
@@ -189,6 +190,9 @@ class SimRadio:
 
     def rx(self):
         """One buffer, so the real bring_up.capture_samples loop drives this."""
+        if self.fail_rx > 0:
+            self.fail_rx -= 1
+            raise OSError("simulated broken pipe")
         return list(self.frame(self.rx_buffer_size))
 
 

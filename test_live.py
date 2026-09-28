@@ -92,6 +92,10 @@ def main():
 
     # --- 1. short range mode ------------------------------------------------
     print("\nShort range mode")
+    check("GUI opens in short-range mode (cars are the target class)",
+          tab.short_range_var.get() and tab.param_vars["max_delay_samples"].get() == "32")
+    tab.on_burst()
+    check("burst shortcut does nothing with no session running", tab.control.burst is None)
     tab.short_range_var.set(True)
     tab._on_short_range_toggle()
     g = tab.param_vars
@@ -117,6 +121,7 @@ def main():
         (3.0, lambda: tab.on_mark("TARGET IN")),
         (5.0, tab.on_burst),
         (5.3, lambda: (tab.note_var.set("during burst"), tab.on_mark())),
+        (8.0, lambda: setattr(RADIO, "fail_rx", 2)),      # the link drops, twice
         (RUN_S, tab.on_stop),
     ]
     ok = run_live(app, tab, script, timeout=RUN_S + 60)
@@ -152,6 +157,17 @@ def main():
     tbd_hits = sum(f["tbd"]["confirmed"] for f in late)
     check("track-before-detect lights TARGET on the car", tbd_hits >= 0.5 * len(late),
           f"{tbd_hits}/{len(late)} frames; last: {frames[-1]['tbd']['reason']}")
+
+    check("always-visible TARGET row shows the detector state",
+          tab.target_mini_var.get() in ("TARGET", "clear")
+          and "Kalman" in tab.det_line_var.get(), tab.det_line_var.get()[:70])
+
+    errs = [e for e in events if e["text"].startswith("capture error")]
+    recon = [e for e in events if e["text"] == "reconnected"]
+    after = [f for f in frames if errs and f["t_rel"] > errs[-1]["t_rel"]]
+    check("a dropped link reconnects instead of ending the session",
+          len(errs) >= 1 and len(recon) >= 1 and len(after) >= 5,
+          f"{len(errs)} errors, {len(recon)} reconnects, {len(after)} frames after")
 
     texts = [e["text"] for e in events]
     check("event marks logged", "TARGET IN" in texts and "during burst" in texts, str(texts))
@@ -205,6 +221,21 @@ def main():
           and abs(rframes[-1]["kf"]["range_m"] - frames[-1]["kf"]["range_m"]) < 1e-6)
     check("replay did not write raw I/Q again",
           not os.path.exists(os.path.join(outdir, "replays", rdirs[0], "capture_meta.json")))
+
+    # --- 5. disk guard -------------------------------------------------------
+    print("\nDisk guard")
+    saved = gui.LiveStreamWorker.MIN_FREE_BYTES
+    gui.LiveStreamWorker.MIN_FREE_BYTES = 1e18      # "the disk is full"
+    tab.label_var.set("diskfull")
+    tab.record_var.set(True)
+    ok = run_live(app, tab, [(0.0, tab.on_start), (4.0, tab.on_stop)], timeout=40)
+    gui.LiveStreamWorker.MIN_FREE_BYTES = saved
+    ddir = [d for d in os.listdir(outdir) if d.endswith("_diskfull")][0]
+    dev = read_jsonl(os.path.join(outdir, ddir, "events.jsonl"))
+    check("raw I/Q recording switches itself off when the disk is nearly full",
+          ok and any("recording OFF" in e["text"] for e in dev)
+          and not os.path.exists(os.path.join(outdir, ddir, "capture_00000.npy"))
+          and not tab.record_var.get())
 
     app.destroy()
     sim_board.uninstall()

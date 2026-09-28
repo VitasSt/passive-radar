@@ -6,7 +6,7 @@ radar bring-up, diagnostics, and a live demo view.
 Run:
     python3 radar_gui.py
 
-Tabs: Guide | Configure | Diagnostics | Live Radar
+Tabs: Guide | Calibration | Configure | Diagnostics | Live Radar
 
 This reuses the verified hardware layer from bring_up.py (dylib bootstrap,
 open_sdr, configure_rx, capture_samples, constants) so the GUI and the CLI
@@ -428,7 +428,15 @@ class GuideTab(ttk.Frame):
         txt = scrolledtext.ScrolledText(self, wrap="word", font=("Menlo", 12),
                                          padx=12, pady=12)
         txt.pack(fill="both", expand=True)
-        txt.insert("1.0", GUIDE_TEXT)
+        # The short field guide comes first -- it is what you want in the
+        # field -- followed by the full reference below it. Single-sourced
+        # from FIELD_GUIDE.md so the file and the tab cannot drift apart.
+        guide_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "FIELD_GUIDE.md")
+        body = GUIDE_TEXT
+        if os.path.isfile(guide_path):
+            with open(guide_path) as f:
+                body = f.read() + "\n\n" + "=" * 78 + "\nFULL REFERENCE\n" + "=" * 78 + "\n\n" + GUIDE_TEXT
+        txt.insert("1.0", body)
         txt.configure(state="disabled")
 
 
@@ -1824,6 +1832,19 @@ class LiveStreamWorker(threading.Thread):
     # (Reasoned from libiio's buffer model; not yet observed on the board.)
     FLUSH_BUFFERS = 4
 
+    # A capture error (the 2026-09-19 broken pipe) reconnects instead of ending
+    # the session; this many consecutive failures give up.
+    MAX_RECONNECTS = 3
+
+    # Raw I/Q recording switches itself off below this much free disk, so an
+    # unattended session cannot fill the capture drive.
+    MIN_FREE_BYTES = 5e9
+
+    # One waterfall row does not need all 3900 Welch segments of a 500 k
+    # frame: 64 k samples (512 segments) look the same and cost ~10x less --
+    # the full-frame version took 91 ms of a ~250 ms frame.
+    WATERFALL_SAMPLES = 1 << 16
+
     def __init__(self, cfg, params, queues, stop_event, control, replay=None):
         super().__init__(daemon=True)
         self.cfg = cfg
@@ -1849,6 +1870,12 @@ class LiveStreamWorker(threading.Thread):
     def _status(self, kind, payload=None):
         self.q["status"].put((kind, payload))
 
+    def _free_bytes(self):
+        try:
+            return shutil.disk_usage(os.path.abspath(self.cfg.outdir)).free
+        except OSError:
+            return float("inf")
+
     # -- frame sources ------------------------------------------------------
     def _radio_frames(self, sdr, fs):
         n = self.params["frame_len"]
@@ -1869,6 +1896,31 @@ class LiveStreamWorker(threading.Thread):
             if wait > 0 and self.params.get("replay_realtime", True):
                 self.stop_event.wait(min(wait, 5.0))
             yield ch0, ch1, t_rel
+
+    @staticmethod
+    def _not_connected():
+        raise RuntimeError("radio not connected")
+        yield  # noqa: unreachable -- makes this a generator
+
+    def _reconnect(self, err, fails):
+        """Reopen and reconfigure the radio after a capture error.
+        Returns (sdr, frames) or (None, None) if it could not."""
+        cfg = self.cfg
+        self.session.mark(f"capture error ({err}); reconnect {fails}/{self.MAX_RECONNECTS}",
+                          kind="system")
+        self._status("burst", f"Capture error: {err} -- reconnecting "
+                              f"({fails}/{self.MAX_RECONNECTS}) ...")
+        self.stop_event.wait(1.0 * fails)
+        try:
+            sdr = bu.open_sdr(cfg.uri, cfg.buffer_size)
+            applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, cfg.lo,
+                                      cfg.gain0, cfg.gain1, roles=cfg.roles)
+        except Exception as e:  # noqa: BLE001
+            self.session.mark(f"reconnect failed: {e}", kind="system")
+            return None, None
+        self.session.mark("reconnected", kind="system")
+        self._status("configured", applied)
+        return sdr, self._radio_frames(sdr, applied["sample_rate_hz"])
 
     # -- burst: N seconds of CONTIGUOUS I/Q, processing paused ----------------
     def _burst(self, sdr, applied, roles, seconds, label):
@@ -1899,8 +1951,13 @@ class LiveStreamWorker(threading.Thread):
         }
         for _ in range(self.FLUSH_BUFFERS):
             sdr.rx()
-        written, files, _interrupted, elapsed = bu.stream_capture(
-            sdr, outdir, n, fs, sidecar, bu.EXFAT_SAFE_MAX_FILE_BYTES)
+        try:
+            written, files, _interrupted, elapsed = bu.stream_capture(
+                sdr, outdir, n, fs, sidecar, bu.EXFAT_SAFE_MAX_FILE_BYTES)
+        except bu.BringUpError as e:     # e.g. not enough disk: a refusal, not a link fault
+            self.session.mark(f"burst refused: {e}", kind="burst")
+            self._status("burst_done", f"Burst NOT taken: {e}")
+            return
         t_end = time.time()
         # Marks made DURING the burst go into its sidecar with capture-relative
         # times -- the event window `static --event-start/--event-end` needs.
@@ -1968,23 +2025,35 @@ class LiveStreamWorker(threading.Thread):
         maxhold = dsp.MaxHold()
         trail = collections.deque(maxlen=40)
         frame_count, index = 0, 0
+        fails = 0
         t_last = time.time()
         t0 = self.session.t0
         try:
             while not self.stop_event.is_set():
-                if ctl.burst is not None:
-                    seconds, label = ctl.burst
-                    ctl.burst = None
-                    if sdr is not None:
-                        self._burst(sdr, applied, roles, seconds, label)
                 try:
+                    if ctl.burst is not None:
+                        seconds, label = ctl.burst
+                        ctl.burst = None
+                        if sdr is not None:
+                            self._burst(sdr, applied, roles, seconds, label)
                     ch0, ch1, t_frame = next(frames)
                 except StopIteration:
                     self._status("replay_end", None)
                     break
                 except Exception as e:  # noqa: BLE001
-                    self._status("error", f"capture failed: {e}")
-                    break
+                    fails += 1
+                    if self.replay is not None or fails > self.MAX_RECONNECTS:
+                        self._status("error", f"capture failed: {e}")
+                        break
+                    del sdr
+                    sdr, frames = self._reconnect(e, fails)
+                    if frames is None:
+                        # A generator that raised is finished, and next() on it
+                        # would read as "replay ended"; keep failing instead so
+                        # the next pass tries to reconnect again.
+                        frames = self._not_connected()
+                    continue
+                fails = 0
                 # Rounded as the recording stores it, so a replay feeds the
                 # trackers bit-identical times and reproduces the live track.
                 t_rel = round(t_frame if self.replay is not None else t_frame - t0, 4)
@@ -1992,10 +2061,17 @@ class LiveStreamWorker(threading.Thread):
 
                 iq_file = None
                 if ctl.record_iq and self.replay is None:
-                    iq_file = self.session.write_iq(index, t_frame, ch0, ch1)
+                    if index % 20 == 0 and self._free_bytes() < self.MIN_FREE_BYTES:
+                        ctl.record_iq = False
+                        self.session.mark("raw I/Q recording OFF: under "
+                                          f"{self.MIN_FREE_BYTES / 1e9:.0f} GB free", kind="system")
+                        self._status("disk_low", self._free_bytes())
+                    else:
+                        iq_file = self.session.write_iq(index, t_frame, ch0, ch1)
 
-                f0, p0_db = welch_psd_db(ch0, fs, nperseg=p["wf_nperseg"])
-                _f1, p1_db = welch_psd_db(ch1, fs, nperseg=p["wf_nperseg"])
+                w = self.WATERFALL_SAMPLES
+                f0, p0_db = welch_psd_db(ch0[:w], fs, nperseg=p["wf_nperseg"])
+                _f1, p1_db = welch_psd_db(ch1[:w], fs, nperseg=p["wf_nperseg"])
                 self._put_latest(self.q["waterfall"], (f0, p0_db, p1_db))
 
                 # ref/surv come from the shared ChannelRoles: chan0 is the
@@ -2111,7 +2187,8 @@ class WaterfallPanel(ttk.Frame):
         self.ax1.set_xlabel("frequency relative to LO (MHz)")
         self.fig.tight_layout()
 
-    def push(self, f0, p0_db, p1_db):
+    def push(self, f0, p0_db, p1_db, draw=True):
+        """Append a row; redraw only if `draw` (the tab is visible)."""
         n_bins = len(p0_db)
         if self.n_bins != n_bins:
             self.reset(n_bins)
@@ -2119,6 +2196,14 @@ class WaterfallPanel(ttk.Frame):
         self.buf1 = np.roll(self.buf1, -1, axis=0)
         self.buf0[-1, :] = p0_db
         self.buf1[-1, :] = p1_db
+        self._f0 = f0
+        if draw:
+            self.draw()
+
+    def draw(self):
+        if self.buf0 is None:
+            return
+        f0 = self._f0
         half_span_mhz = (f0[-1] - f0[0]) / 2 / 1e6
         extent = [-half_span_mhz, half_span_mhz, 0, self.HISTORY_ROWS]
         self.im0.set_data(self.buf0)
@@ -2361,6 +2446,8 @@ class TrackPanel(ttk.Frame):
 
     def add(self, rec):
         self.recs.append(rec)
+        if len(self.recs) > 20000:          # ~3 h at 2 frames/s; plots show a window
+            del self.recs[:5000]
         self._dirty = True
 
     def add_event(self, ev):
@@ -2598,6 +2685,19 @@ class LiveRadarTab(ttk.Frame):
         self.coherence_meter = CoherenceMeter(self)
         self.coherence_meter.pack(fill="x", padx=6, pady=(4, 0))
 
+        # Detector + track state, visible from every view: only the visible
+        # plot is redrawn, so the Range-Doppler side panel cannot be the only
+        # place TARGET shows.
+        det_row = ttk.Frame(self, padding=(10, 2))
+        det_row.pack(fill="x")
+        self.target_mini_var = tk.StringVar(value="--")
+        self.target_mini = tk.Label(det_row, textvariable=self.target_mini_var, width=8,
+                                    font=("Menlo", 13, "bold"), fg="white", bg="#555")
+        self.target_mini.pack(side="left")
+        self.det_line_var = tk.StringVar(value="")
+        ttk.Label(det_row, textvariable=self.det_line_var, font=("Menlo", 10)).pack(
+            side="left", padx=8)
+
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True)
         self.waterfall_panel = WaterfallPanel(nb, app.cfg.roles)
@@ -2607,6 +2707,24 @@ class LiveRadarTab(ttk.Frame):
         nb.add(self.track_panel, text="Track (Kalman)")
         nb.add(self.waterfall_panel, text="Waterfall")
         self.view_nb = nb
+        self._latest_lf = None
+        nb.bind("<<NotebookTabChanged>>", lambda _e: self._draw_visible(force=True))
+
+        # Hands-free marking during a pass: Cmd (or Ctrl) + I / O / K / B.
+        for mod in ("Command", "Control"):
+            try:                          # "Command" exists only on macOS Tk
+                app.bind_all(f"<{mod}-i>", lambda _e: self.on_mark("TARGET IN"))
+                app.bind_all(f"<{mod}-o>", lambda _e: self.on_mark("TARGET OUT"))
+                app.bind_all(f"<{mod}-k>", lambda _e: self.on_mark())
+                app.bind_all(f"<{mod}-b>", lambda _e: self.on_burst())
+            except tk.TclError:
+                pass
+
+        # Cars are the target class now (CLAUDE.md, 2026-09-21), so the GUI
+        # opens in short-range mode; untick it for the aircraft window.
+        self.short_range_var.set(True)
+        self._on_short_range_toggle()
+        self._saved_search = ("2000", "300", "8")
 
     # -- settings -----------------------------------------------------------
     def _on_short_range_toggle(self):
@@ -2761,6 +2879,8 @@ class LiveRadarTab(ttk.Frame):
         self.session_var.set(f"marked at t={ev['t_rel']:.1f} s: {text}")
 
     def on_burst(self):
+        if self.session is None or self.worker is None or self.worker.replay is not None:
+            return                       # the keyboard shortcut bypasses the disabled button
         try:
             seconds = float(self.burst_var.get())
         except ValueError:
@@ -2807,6 +2927,10 @@ class LiveRadarTab(ttk.Frame):
                 elif kind == "burst_done":
                     self.session_var.set(payload)
                     self._set_session_buttons(True)
+                elif kind == "disk_low":
+                    self.record_var.set(False)
+                    self.session_var.set(f"RAW I/Q RECORDING STOPPED: only {payload / 1e9:.1f} GB "
+                                         "free. Bursts and the per-frame log continue.")
                 elif kind == "replay_end":
                     self.session_var.set("Replay finished.")
                 elif kind == "error":
@@ -2820,9 +2944,10 @@ class LiveRadarTab(ttk.Frame):
         except queue.Empty:
             pass
 
+        view = self.view_nb.index("current")
         try:
             f0, p0_db, p1_db = q["waterfall"].get_nowait()
-            self.waterfall_panel.push(f0, p0_db, p1_db)
+            self.waterfall_panel.push(f0, p0_db, p1_db, draw=(view == 2))
         except queue.Empty:
             pass
         try:
@@ -2835,11 +2960,37 @@ class LiveRadarTab(ttk.Frame):
         except queue.Empty:
             pass
         try:
-            self.rd_panel.push(q["caf"].get_nowait())
+            lf = q["caf"].get_nowait()
+            self._latest_lf = lf
+            self._update_detect_row(lf)
+            if view == 0:
+                self.rd_panel.push(lf)
         except queue.Empty:
             pass
-        self.track_panel.redraw()
+        if view == 1:
+            self.track_panel.redraw()
         self.after(150, self.poll)
+
+    def _draw_visible(self, force=False):
+        """Bring the newly selected view up to date (hidden ones skip drawing:
+        the Range-Doppler map and waterfall cost ~85 and ~36 ms a frame)."""
+        view = self.view_nb.index("current")
+        if view == 0 and self._latest_lf is not None:
+            self.rd_panel.push(self._latest_lf)
+        elif view == 1:
+            self.track_panel.redraw(force=force)
+        elif view == 2:
+            self.waterfall_panel.draw()
+
+    def _update_detect_row(self, lf):
+        v, k = lf.verdict, lf.kf
+        self.rd_panel._read_threshold()
+        self.target_mini_var.set("TARGET" if v.confirmed else "clear")
+        self.target_mini.configure(bg="#0a7a2f" if v.confirmed else "#555")
+        kal = (f"Kalman {k.status}: {k.range_m:.0f} m, {k.doppler_hz:+.0f} Hz, "
+               f"{-k.range_rate_m_s * 3.6:+.0f} km/h closing"
+               if k.status != "none" else "Kalman: no track")
+        self.det_line_var.set(f"{kal}   |   {v.reason}")
 
     def _finish(self, session_dir=None):
         was_replay = self.worker is not None and self.worker.replay is not None
