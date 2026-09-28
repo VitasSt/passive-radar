@@ -2336,12 +2336,21 @@ class RangeDopplerPanel(ttk.Frame):
         frame = lf.frame
         caf_res, mask_report, det, kst = frame.caf, frame.mask, frame.detection, lf.kf
         eligible = mask_report.mask
-        if lf.floor == "range":
-            # Show what the detector scores: dB above each range bin's own floor.
-            caf_db = dsp.snr_map_db(caf_res, eligible, "range")
-            eligible = eligible & np.isfinite(caf_db)
-            caf_db = np.where(np.isfinite(caf_db), caf_db, np.nan)
-            cbar_label = "dB above per-range floor (what is scored)"
+        cfar = lf.floor == "range"
+        if cfar:
+            # dB above each range bin's own floor -- the scale the detector
+            # scores on. Scoring uses eligible cells only, but EVERY cell is
+            # drawn: masked ones (direct path, zero-Doppler notch, edges) keep
+            # their real values under the grey veil instead of going blank,
+            # which is what made the first version look like data was cut.
+            caf_db = 20 * np.log10(caf_res.magnitude + 1e-12)
+            col_floor = np.median(caf_db, axis=0)
+            ok = eligible.sum(axis=0) >= dsp.CFAR_MIN_CELLS
+            for j in np.nonzero(ok)[0]:
+                col_floor[j] = np.median(caf_db[eligible[:, j], j])
+            caf_db = caf_db - col_floor[None, :]
+            cbar_label = (f"dB above range-bin floor (threshold "
+                          f"{self.control.snr_threshold_db:g} dB)")
         else:
             caf_db = 20 * np.log10(caf_res.magnitude + 1e-12)
             cbar_label = "dB (scaled to eligible bins)"
@@ -2363,7 +2372,14 @@ class RangeDopplerPanel(ttk.Frame):
             span = 30.0
         # Colour scale from ELIGIBLE bins only, so the direct-signal patch and
         # the illuminator's own structure cannot flatten everything else.
-        vmax = float(np.nanmax(caf_db[eligible])) if eligible.any() else float(np.nanmax(caf_db))
+        if cfar:
+            # Fixed scale: 0 = background, top = threshold + 10 dB. Noise stays
+            # dark and only cells nearing the threshold light up, frame after
+            # frame, instead of re-stretching 30 dB down from whatever peaked.
+            vmax = self.control.snr_threshold_db + 10.0
+            span = vmax
+        else:
+            vmax = float(np.nanmax(caf_db[eligible])) if eligible.any() else float(np.nanmax(caf_db))
         if self.im is None:
             cmap = matplotlib.colormaps["inferno"].copy()
             cmap.set_bad("black")
