@@ -1833,8 +1833,10 @@ class LiveStreamWorker(threading.Thread):
     FLUSH_BUFFERS = 4
 
     # A capture error (the 2026-09-19 broken pipe) reconnects instead of ending
-    # the session; this many consecutive failures give up.
-    MAX_RECONNECTS = 3
+    # the session; this many consecutive failures give up. Waits grow to 10 s,
+    # ~70 s in all: enough to ride out a board reboot (seen 2026-09-28, when
+    # 3 tries over ~26 s gave up while the board was still booting).
+    MAX_RECONNECTS = 6
 
     # Raw I/Q recording switches itself off below this much free disk, so an
     # unattended session cannot fill the capture drive.
@@ -1880,8 +1882,7 @@ class LiveStreamWorker(threading.Thread):
     def _radio_frames(self, sdr, fs):
         n = self.params["frame_len"]
         while True:
-            for _ in range(self.FLUSH_BUFFERS):
-                sdr.rx()
+            bu.flush_rx(sdr, self.FLUSH_BUFFERS)
             t_start = time.time()
             ch0, ch1 = bu.capture_samples(sdr, n)
             yield ch0, ch1, t_start + 0.5 * n / fs
@@ -1910,7 +1911,7 @@ class LiveStreamWorker(threading.Thread):
                           kind="system")
         self._status("burst", f"Capture error: {err} -- reconnecting "
                               f"({fails}/{self.MAX_RECONNECTS}) ...")
-        self.stop_event.wait(1.0 * fails)
+        self.stop_event.wait(min(2.0 * fails, 10.0))
         try:
             sdr = bu.open_sdr(cfg.uri, cfg.buffer_size)
             applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, cfg.lo,
@@ -1949,8 +1950,7 @@ class LiveStreamWorker(threading.Thread):
             "channel_roles": roles.to_dict(),
             "live_session": os.path.basename(self.session.dir),
         }
-        for _ in range(self.FLUSH_BUFFERS):
-            sdr.rx()
+        bu.flush_rx(sdr, self.FLUSH_BUFFERS)
         try:
             written, files, _interrupted, elapsed = bu.stream_capture(
                 sdr, outdir, n, fs, sidecar, bu.EXFAT_SAFE_MAX_FILE_BYTES)
@@ -2670,7 +2670,9 @@ class LiveRadarTab(ttk.Frame):
         for b in self.mark_btns:
             b.pack(side="left", padx=(4, 0))
         ttk.Label(rec_row, text="Burst (s):").pack(side="left", padx=(14, 2))
-        self.burst_var = tk.StringVar(value="10")
+        # 5 s: at the ~8.5 MSPS this laptop reads (2026-09-28), a burst stays
+        # gap-free for ~4.5 s even with the deep capture queue.
+        self.burst_var = tk.StringVar(value="5")
         ttk.Entry(rec_row, textvariable=self.burst_var, width=5).pack(side="left")
         self.burst_btn = ttk.Button(rec_row, text="Burst capture", command=self.on_burst)
         self.burst_btn.pack(side="left", padx=(4, 0))

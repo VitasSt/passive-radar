@@ -37,7 +37,7 @@ import radar_gui as gui   # noqa: E402 -- must follow install(); it reads bu at 
 
 TARGET_RANGE_M = 750.0
 TARGET_RDOT = -9.0        # closing at 32 km/h of bistatic range rate -> +55 Hz
-RUN_S = 14.0
+RUN_S = 16.0
 
 failures = []
 
@@ -121,7 +121,7 @@ def main():
         (3.0, lambda: tab.on_mark("TARGET IN")),
         (5.0, tab.on_burst),
         (5.3, lambda: (tab.note_var.set("during burst"), tab.on_mark())),
-        (8.0, lambda: setattr(RADIO, "fail_rx", 2)),      # the link drops, twice
+        (6.0, lambda: setattr(RADIO, "fail_rx", 2)),      # the link drops, twice
         (RUN_S, tab.on_stop),
     ]
     ok = run_live(app, tab, script, timeout=RUN_S + 60)
@@ -166,7 +166,7 @@ def main():
     recon = [e for e in events if e["text"] == "reconnected"]
     after = [f for f in frames if errs and f["t_rel"] > errs[-1]["t_rel"]]
     check("a dropped link reconnects instead of ending the session",
-          len(errs) >= 1 and len(recon) >= 1 and len(after) >= 5,
+          len(errs) >= 1 and len(recon) == len(errs) and len(after) >= 3,
           f"{len(errs)} errors, {len(recon)} reconnects, {len(after)} frames after")
 
     texts = [e["text"] for e in events]

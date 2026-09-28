@@ -510,11 +510,97 @@ def configure_rx(sdr, sample_rate_hz, rf_bandwidth_hz, lo_hz, gain0_db, gain1_db
     }
 
 
+def raw_rx_rows(sdr):
+    """One libiio buffer as CAPTURE_DTYPE rows, bypassing pyadi's conversion.
+
+    Measured in the field 2026-09-28 (1 Gb/s link, 131 k buffers): the bare
+    libiio refill keeps up with 10 MSPS, but pyadi's rx() -- per-channel
+    demux plus complex128 construction in Python -- only managed ~7 MSPS,
+    and `capture` with its per-sample rounding ~5 MSPS. Anything slower than
+    real time overflows libiio's kernel queue, so a "10 s" capture was about
+    half data and half GAPS between buffers.
+
+    The raw buffer is already the capture format: interleaved int16 words
+    voltage0..3 = ch0 I, ch0 Q, ch1 I, ch1 Q, each a 12-bit signed sample in
+    16 bits. Sign-extending from bit 11 reproduces pyadi's per-channel decode
+    bit for bit (verified on the board against chan.read() of the same
+    buffer). Returns None when there is no raw libiio buffer (sim_board), so
+    callers fall back to sdr.rx().
+    """
+    buf = getattr(sdr, "_rxbuf", None)
+    if buf is None and hasattr(sdr, "_rx_init_channels") and hasattr(sdr, "_rxadc"):
+        sdr._rx_init_channels()
+        buf = getattr(sdr, "_rxbuf", None)
+    if buf is None or not hasattr(buf, "refill"):
+        return None
+    if list(getattr(sdr, "_rx_channel_names", [])) != ["voltage0", "voltage1", "voltage2", "voltage3"] \
+            or list(sdr.rx_enabled_channels) != [0, 1]:
+        return None                       # not the 2x2 layout this decode assumes
+    buf.refill()
+    words = np.frombuffer(buf.read(), dtype="<i2")
+    words = (words << 4) >> 4             # sign-extend 12 -> 16 bits
+    return words.view(CAPTURE_DTYPE)
+
+
+def set_kernel_buffers(sdr, n):
+    """Set libiio's kernel buffer queue depth (recreates the RX buffer).
+    Returns False when the device has no such control (sim_board)."""
+    adc = getattr(sdr, "_rxadc", None)
+    if adc is None or not hasattr(adc, "set_kernel_buffers_count"):
+        return False
+    try:
+        sdr.rx_destroy_buffer()
+        adc.set_kernel_buffers_count(int(n))
+        sdr._rx_init_channels()
+        return True
+    except Exception:  # noqa: BLE001 -- leave the default queue rather than fail a capture
+        return False
+
+
+# Capture/burst queue depth. On 2026-09-28 the host read only ~8.4-8.7 MSPS
+# against the radio's 10, so libiio's default 4-buffer queue (52 ms) overflowed
+# ~0.35 s into every capture and the rest was data with gaps. 64 x 131 k
+# buffers (0.84 s, 67 MB of board RAM -- accepted by the board) holds ~4.5 s
+# gap-free at that rate. Live frames keep 4, so each frame is fresh.
+CAPTURE_KERNEL_BUFFERS = 64
+
+
+def gapfree_samples_estimate(effective_msps, fs, queue_samples):
+    """Samples at the start of a capture that fit before the queue overflows."""
+    r = effective_msps * 1e6
+    if r <= 0:
+        return 0
+    if r >= 0.995 * fs:
+        return None                       # kept up: the whole capture is gap-free
+    return int(queue_samples / (fs / r - 1.0))
+
+
+def flush_rx(sdr, n_buffers):
+    """Read and discard n buffers (stale kernel-queue data after a pause)."""
+    for _ in range(n_buffers):
+        if raw_rx_rows(sdr) is None:
+            sdr.rx()
+
+
 def capture_samples(sdr, n_samples):
     """Pull >= n_samples from both channels and trim to exactly n_samples.
-    Loops sdr.rx() as needed since rx_buffer_size caps a single call."""
+    Loops buffer reads as needed since rx_buffer_size caps a single call.
+    Uses the raw libiio path when available (see raw_rx_rows) -- it is the
+    only way this laptop keeps up with 10 MSPS -- else sdr.rx()."""
+    parts, got = [], 0
+    rows = raw_rx_rows(sdr)
+    if rows is not None:
+        while True:
+            parts.append(rows)
+            got += len(rows)
+            if got >= n_samples:
+                break
+            rows = raw_rx_rows(sdr)
+        r = np.concatenate(parts)[:n_samples]
+        ch0 = r["ch0_i"].astype(np.float32) + 1j * r["ch0_q"].astype(np.float32)
+        ch1 = r["ch1_i"].astype(np.float32) + 1j * r["ch1_q"].astype(np.float32)
+        return ch0, ch1
     ch0_parts, ch1_parts = [], []
-    got = 0
     while got < n_samples:
         d = sdr.rx()
         ch0_parts.append(np.asarray(d[0]))
@@ -1458,6 +1544,9 @@ def stream_capture(sdr, outdir, n_samples, fs, sidecar_meta, max_file_bytes,
     rows_per_file = int(max_file_bytes // CAPTURE_DTYPE.itemsize)
     files = []
     written = 0
+    deep = set_kernel_buffers(sdr, CAPTURE_KERNEL_BUFFERS)
+    queue_samples = CAPTURE_KERNEL_BUFFERS * int(getattr(sdr, "rx_buffer_size", 1 << 17)) if deep \
+        else 4 * int(getattr(sdr, "rx_buffer_size", 1 << 17))
     t0 = time.time()
     t_report = t0
     interrupted = False
@@ -1472,15 +1561,20 @@ def stream_capture(sdr, outdir, n_samples, fs, sidecar_meta, max_file_bytes,
             filled = 0
             try:
                 while filled < this_file:
-                    d = sdr.rx()
-                    got = min(len(d[0]), this_file - filled)
-                    c0 = np.asarray(d[0][:got])
-                    c1 = np.asarray(d[1][:got])
-                    sl = arr[filled:filled + got]
-                    sl["ch0_i"] = np.round(c0.real).astype(np.int16)
-                    sl["ch0_q"] = np.round(c0.imag).astype(np.int16)
-                    sl["ch1_i"] = np.round(c1.real).astype(np.int16)
-                    sl["ch1_q"] = np.round(c1.imag).astype(np.int16)
+                    rows = raw_rx_rows(sdr)
+                    if rows is not None:      # fast path: straight copy, no conversion
+                        got = min(len(rows), this_file - filled)
+                        arr[filled:filled + got] = rows[:got]
+                    else:
+                        d = sdr.rx()
+                        got = min(len(d[0]), this_file - filled)
+                        c0 = np.asarray(d[0][:got])
+                        c1 = np.asarray(d[1][:got])
+                        sl = arr[filled:filled + got]
+                        sl["ch0_i"] = np.round(c0.real).astype(np.int16)
+                        sl["ch0_q"] = np.round(c0.imag).astype(np.int16)
+                        sl["ch1_i"] = np.round(c1.real).astype(np.int16)
+                        sl["ch1_q"] = np.round(c1.imag).astype(np.int16)
                     filled += got
                     now = time.time()
                     if now - t_report >= progress_every:
@@ -1510,7 +1604,20 @@ def stream_capture(sdr, outdir, n_samples, fs, sidecar_meta, max_file_bytes,
                 break
     finally:
         elapsed = time.time() - t0
+        if deep:
+            set_kernel_buffers(sdr, 4)
+        eff = (written / elapsed / 1e6) if elapsed > 0 else 0.0
+        gapfree = gapfree_samples_estimate(eff, fs, queue_samples)
+        if gapfree is not None and written:
+            print(f"    gap-free estimate: first {min(gapfree, written) / fs:.1f} s "
+                  f"({CAPTURE_KERNEL_BUFFERS if deep else 4}-buffer queue at "
+                  f"{eff:.2f} MSPS read rate); after that, buffers were dropped")
         sidecar = dict(sidecar_meta)
+        sidecar.update({
+            "kernel_buffers": CAPTURE_KERNEL_BUFFERS if deep else 4,
+            "gapfree_samples_estimate": (int(written) if gapfree is None
+                                         else int(min(gapfree, written))),
+        })
         sidecar.update({
             "dtype": "structured: [('ch0_i','<i2'),('ch0_q','<i2'),('ch1_i','<i2'),('ch1_q','<i2')]",
             "bytes_per_sample_row": CAPTURE_DTYPE.itemsize,
