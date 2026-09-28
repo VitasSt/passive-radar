@@ -230,8 +230,10 @@ class LiveSession:
         with self._lock:
             self._frames_f.write(json.dumps(_jsonable(rec)) + "\n")
             self.frames_logged += 1
-            if self.frames_logged % 10 == 0:
-                self._frames_f.flush()
+            # Every frame: at ~2 frames/s it is free, and on 2026-09-28 a
+            # killed session lost the timestamps of its last 6 frames to the
+            # old every-10th-frame flush.
+            self._frames_f.flush()
 
     def close(self, maxhold=None):
         self.mark("session stop", kind="system")

@@ -3105,6 +3105,11 @@ def main():
     ap.add_argument("--label", default="", help="Live: session label")
     args = ap.parse_args()
     app = App()
+    # A SIGTERM (pkill, logout, a script closing the GUI) shuts down like the
+    # window's close button, so the live session is closed and its sidecar
+    # written -- instead of dying mid-session with the last seconds unlisted.
+    import signal
+    signal.signal(signal.SIGTERM, lambda *_: app.after(0, app.on_close))
     if args.live:
         tab = app.live_tab
         app.notebook.select(tab)
