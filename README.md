@@ -1,11 +1,12 @@
 # Field test checklist -- LibreSDR passive radar
 
-Five files matter:
+The files that matter:
 
 - `bring_up.py` -- the CLI. Ten subcommands; see the run order below.
 - `radar_gui.py` -- an all-in-one GUI wrapping the same checks, plus a "Live
-  Radar" tab (coherence meter + Doppler waterfall + range-Doppler) for
-  demoing: `python3 radar_gui.py`. It has an in-app Guide tab -- read it
+  Radar" tab (coherence meter, bistatic range-Doppler map, Kalman track
+  plots, spectrum waterfall, field recording and replay):
+  `./field_day.command`. It has an in-app Guide tab -- read it
   before presenting the Range-Doppler view to anyone.
 - `pcr_dsp.py` -- the signal processing, shared by both. Hardware-free and
   self-testing: `python3 pcr_dsp.py` validates the whole chain in under a
@@ -16,6 +17,12 @@ Five files matter:
 - `test_calibration.py` -- drives the whole GUI calibration wizard against
   the simulator, from deliberately wrong channel roles. Run it after
   touching the GUI or the DSP.
+- `live_session.py` -- what the Live Radar tab records (raw I/Q frames, a
+  per-frame log, your event marks) and the replay of it. Hardware-free.
+- `test_live.py` -- drives the Live Radar tab against the simulator with a
+  simulated car: tracking, recording, burst capture, replay.
+- `field_day.command` -- double-click launcher: runs `doctor`, then the GUI
+  with the conda interpreter (the only one that can talk to the board).
 
 ---
 
@@ -81,6 +88,115 @@ It also does the parts that are pure tedium by hand:
 It writes the same `captures/session.json` the CLI reads, so calibrate in the
 GUI and capture from the terminal if you like. Nothing is saved until the
 final step, so aborting partway leaves your previous settings intact.
+
+---
+
+## Field day with the Live Radar tab (added 2026-09-28)
+
+### Launch
+
+Double-click `field_day.command` (or `./field_day.command`). It runs
+`doctor`, then the GUI **with the conda interpreter**. Plain `python3
+radar_gui.py` also opens the GUI, but it cannot reach the board; Start Live
+then says so instead of hanging.
+
+### What the Live Radar tab shows
+
+- **Range-Doppler** (default view): x = bistatic range (excess path, m),
+  y = Doppler (Hz), right axis = bistatic closing rate (km/h, exact:
+  `dR/dt = -lambda * f_d`). **Positive Doppler = excess path shrinking.**
+  Grey = bins the mask excludes (direct path, zero-Doppler notch,
+  illuminator structure). White ring = this frame's peak. Cyan cross + trail
+  = Kalman track.
+- **Track (Kalman)**: range, Doppler, and SNR + coherence against time.
+  Dots are frame peaks (black above threshold), the line is the Kalman
+  estimate (solid = confirmed, dotted = tentative) with a ±2σ band. Your
+  marks are vertical lines.
+- **TARGET box** = track-before-detect (TBD), the only detector. **The Kalman
+  track is an estimate, not a detection.** On the real 2026-09-19 capture it
+  briefly "confirms" through illuminator structure at delay 16, and TBD
+  correctly does not.
+- **Coherence meter**, as before: the go/no-go gate.
+
+Tick **Short range (car/drone)** for cars. Besides the search window it now
+caps ECA-B batches (1 for a 500 k frame, 2 for 1 M). With the old 8
+batches, a car at +55 Hz lost 9 dB and showed a *mirror image at −101 Hz*,
+i.e. closing looked like receding. Fewer batches cost only 0.1–0.35 dB of
+cancellation on real data.
+
+### What gets recorded (automatically, on every Start)
+
+`captures/live_YYYYMMDD_HHMMSS_<label>/`:
+
+| file | what |
+|---|---|
+| `capture_NNNNN.npy` + `capture_meta.json` | raw I/Q of every processed frame (untick *Record raw I/Q* while just aiming). Frames have **gaps** between them. |
+| `frames.jsonl` | per frame: coherence, cancellation, peak, top-5 eligible bins, TBD verdict, Kalman state |
+| `events.jsonl` | your marks, bursts, start/stop |
+| `session_meta.json` | settings, radio readback, channel roles, `git describe` |
+| `maxhold.npz` | max-hold CAF over the session |
+
+- **Mark / Target IN / Target OUT** (or type a note + Enter) timestamps what
+  is happening. Use them: the 2026-09-20 static result is still open because
+  its event window had to be guessed.
+- **Burst capture** pauses the display and streams N seconds **contiguous**
+  to `captures/burst_<label>_<stamp>/`. Marks made during it go into its
+  sidecar with capture-relative times, ready for `static --event-start`.
+  Use a burst whenever you want analysable data, e.g. during every car pass.
+- Budget: live recording ≈ 4 MB per frame (~20 GB/hour); a 10 s burst is
+  800 MB. `doctor` prints free space; the status line shows it live.
+
+### Run order for today
+
+The hardware half of the reference upgrade is done. **The question today is
+whether the new antennas improve cancellation outdoors.** Until measured,
+the short-range NO-GO stands (48 dB short at the old antenna).
+
+1. **Calibrate** (Calibration tab). Let the gain step run; don't reuse
+   old gains. The new surveillance antenna is 30+ dB hotter at the LO than
+   the old one was.
+2. **Coherence in operating geometry.** Live Radar, Short range ticked,
+   label `baseline`. Read the coherence meter and the *cancellation* line in
+   the readout. Take **3 × 10 s bursts with nothing moving**. These are the
+   empty-scene controls that false-alarm tuning at home needs.
+3. **GO/NO-GO on site** (a minute, no radio needed):
+   `python3 bring_up.py analyze captures/burst_baseline_<stamp> --short-range`.
+   A GO, or a much smaller shortfall than 48 dB, is today's headline result
+   either way.
+4. **Car passes** (label `car`). Park and drive *away* from the illuminator
+   direction (backscatter). Put the speed and direction in the note, press
+   **Target IN** / **Target OUT**, and burst during the pass. Do both
+   directions, since the Doppler sign should flip. Try 20 / 30 / 50 km/h;
+   below ~13 km/h is inside the notch.
+5. **Static** (label `static-3m`, `-6m`, `-10m`): burst ~30 s with the person
+   out / in / out, pressing Target IN/OUT at each change.
+6. Put the site, illuminator bearing and antenna pointing in a note. A photo
+   helps.
+
+### Bringing it home
+
+`captures/` is gitignored and lives on this exFAT drive; copy the day's
+`live_*` and `burst_*` somewhere else too. At home, no conda and no radio:
+
+```bash
+python3 radar_gui.py            # Live Radar -> "Replay capture..." -> pick live_* or burst_*
+python3 bring_up.py analyze captures/live_<stamp>_car --short-range      # recorded frame length + times used automatically
+python3 bring_up.py analyze captures/burst_car_<stamp> --short-range
+python3 bring_up.py static  captures/burst_static-3m_<stamp> --event-start <s> --event-end <s>
+```
+
+Replay runs the recording through the same display and trackers at its
+recorded pace, and writes its own log under `captures/replays/`. That lets
+you compare a code change against the field result frame by frame.
+`frames.jsonl` keeps the top 5 peaks per frame, so tracker and threshold
+work can proceed from the log alone.
+
+### Not yet verified on the board
+
+The live path runs against the simulator only. It discards 4 libiio buffers
+before each live frame so no frame straddles stale and fresh data. That is
+reasoned from libiio's default buffer count and harmless if unneeded, but it
+hasn't been observed on hardware. Note the frames/s the status line reports.
 
 ---
 

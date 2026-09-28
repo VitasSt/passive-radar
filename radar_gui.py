@@ -45,12 +45,15 @@ import time
 import queue
 import threading
 import datetime
+import shutil
+import collections
+import dataclasses
 
 import numpy as np
 from scipy import signal
 
 import tkinter as tk
-from tkinter import ttk, scrolledtext, messagebox
+from tkinter import ttk, scrolledtext, messagebox, filedialog
 
 # NOTE: we deliberately never call matplotlib.use()/pyplot here. bring_up.py
 # (imported below) sets the Agg backend as a side effect of its own import,
@@ -63,6 +66,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
 import bring_up as bu  # reuse the verified dylib bootstrap + hardware layer
 import pcr_dsp as dsp  # the validated, self-tested processing chain
+import live_session    # what the Live tab records, and replaying it
 
 
 # =============================================================================
@@ -366,16 +370,26 @@ LIVE RADAR -> Range-Doppler
       trials -- before any cross-channel processing ran;
     - clutter cancellation (ECA-B or CLEAN, selectable above the plot).
 
+  Axes: x = bistatic range (excess path), y = Doppler, right-hand axis =
+  bistatic closing rate in km/h. That conversion is EXACT (dR/dt =
+  -lambda * f_d) -- it is the rate the excess path changes, not the car's
+  speed, which is at least half of it. Positive Doppler = closing.
+  Grey = masked bins, white ring = frame peak, cyan = Kalman track.
+
   TARGET is decided by TRACK-BEFORE-DETECT, not by one frame. A peak must
-  persist across frames AND move smoothly to flag. Every artifact chased
-  on 2026-09-19 sat at a fixed delay/Doppler, so none of them can. The
-  reason line under the indicator says why it is not flagging, which is
-  usually more informative than the flag itself.
+  persist across frames AND move smoothly -- or, for a car too slow to
+  cross a 30 m bin within the window, hold a steady Doppler that is
+  KINEMATICALLY consistent with not having moved bins yet. A peak that
+  stays in one bin long after its own Doppler says it should have left is
+  rejected as fixed structure. The reason line under the indicator says
+  why it is or is not flagging.
+
+  The cyan KALMAN track (and the Track tab) is an ESTIMATE through the
+  frame peaks, not a detector. It integrates the fine Doppler into the
+  coarse 30 m range, so its range is far better than one bin -- but fed
+  noise it will still draw a tentative track through it.
 
   STILL TRUE, and no amount of processing fixes it:
-    - The Doppler axis assumes roughly monostatic geometry to convert Hz to
-      m/s. Real bistatic Doppler depends on target position relative to
-      both the illuminator and the receiver -- order of magnitude only.
     - The delay/range axis is UNCALIBRATED excess path length (c * delay),
       not true target range. No known-position reference target has been
       used to calibrate out cable and system delays yet.
@@ -396,7 +410,10 @@ FIELD-TEST QUICK REFERENCE
     picked up automatically here and by the CLI -- no retyping.
   - exFAT capture drive: /Volumes/linux-gnu, 4 GB max file size -- handled
     by the CLI's `capture` mode, which streams to disk (so an interrupted
-    capture keeps what it got). Live Radar still doesn't save raw IQ.
+    capture keeps what it got). Live Radar records every session to
+    captures/live_*/ (raw IQ frames, per-frame log, your marks); its Burst
+    button takes contiguous captures. See README "Field day with the Live
+    Radar tab" for the run order and how to replay it all at home.
   - Keep continuous captures to ~40 s. Two 120 s attempts failed on
     2026-09-19; every capture at or under 40 s completed.
   - If "import adi" ever fails outside this GUI: see bring_up.py's own
@@ -1756,26 +1773,67 @@ class DiagnosticsTab(ttk.Frame):
 
 
 # =============================================================================
-# Live Radar tab -- continuous streaming: Waterfall + Range-Doppler
+# Live Radar tab -- continuous streaming: Waterfall + Range-Doppler + Track,
+# with every session recorded to disk (live_session.py) for work at home.
 # =============================================================================
 
-class LiveStreamWorker(threading.Thread):
-    """Owns the one persistent SDR connection used while streaming. Captures
-    a frame, computes a waterfall row (cheap) and a CAF frame (expensive),
-    and drops stale results rather than queuing a backlog -- so the GUI
-    always shows the freshest data even if CAF compute falls behind the
-    hardware's capture rate."""
+class LiveControl:
+    """Settings the GUI changes while the worker runs.
 
-    def __init__(self, cfg, params, waterfall_q, caf_q, status_q, stop_event, coh_q):
+    Plain attribute reads/writes, read once per frame by the worker: the GUI
+    thread never touches the radio or the tracker directly.
+    """
+
+    def __init__(self, snr_threshold_db=12.0, record_iq=True):
+        self.snr_threshold_db = float(snr_threshold_db)
+        self.record_iq = bool(record_iq)
+        self.burst = None          # (seconds, label) -- consumed by the worker
+        self.reset_track = False
+
+
+@dataclasses.dataclass
+class LiveFrame:
+    """One processed frame plus everything the displays draw on top of it."""
+    index: int
+    t_rel: float
+    frame: object              # dsp.FrameResult
+    verdict: object            # dsp.TrackVerdict
+    kf: object                 # dsp.KalmanState
+    trail: list                # recent (range_m, doppler_hz) Kalman estimates
+    lo_hz: float
+
+
+class LiveStreamWorker(threading.Thread):
+    """Owns the one persistent SDR connection used while streaming (or a
+    CaptureReplay, which quacks the same way). Per frame: capture, record,
+    waterfall row, full processing chain, track-before-detect and Kalman.
+
+    Tracking runs HERE, not in the GUI: the display drops stale frames when it
+    falls behind (it always shows the freshest), and a tracker fed only the
+    frames that happened to get drawn sees irregular gaps it cannot know
+    about. Every frame reaches the trackers and the session log.
+    """
+
+    # libiio's default is 4 kernel buffers, and pyadi's ad9361 does not change
+    # it. While the previous frame is being processed the DMA fills those four
+    # and then stalls, so the next frame would begin with up to four STALE
+    # buffers and then jump to fresh data -- a discontinuity inside the frame
+    # once it is longer than four buffers (a 1 M-sample frame is eight), which
+    # smears the Doppler axis. Reading and discarding them first costs ~50 ms
+    # per frame and keeps every frame contiguous and correctly time-stamped.
+    # (Reasoned from libiio's buffer model; not yet observed on the board.)
+    FLUSH_BUFFERS = 4
+
+    def __init__(self, cfg, params, queues, stop_event, control, replay=None):
         super().__init__(daemon=True)
         self.cfg = cfg
         self.params = params
-        self.waterfall_q = waterfall_q
-        self.caf_q = caf_q
-        self.status_q = status_q
+        self.q = queues
         self.stop_event = stop_event
-        self.coh_q = coh_q
+        self.control = control
+        self.replay = replay
         self.self_amb = None
+        self.session = None
 
     @staticmethod
     def _put_latest(q, item):
@@ -1788,79 +1846,240 @@ class LiveStreamWorker(threading.Thread):
         except queue.Full:
             pass
 
+    def _status(self, kind, payload=None):
+        self.q["status"].put((kind, payload))
+
+    # -- frame sources ------------------------------------------------------
+    def _radio_frames(self, sdr, fs):
+        n = self.params["frame_len"]
+        while True:
+            for _ in range(self.FLUSH_BUFFERS):
+                sdr.rx()
+            t_start = time.time()
+            ch0, ch1 = bu.capture_samples(sdr, n)
+            yield ch0, ch1, t_start + 0.5 * n / fs
+
+    def _replay_frames(self):
+        """Recorded frames, paced to their recorded times (never faster)."""
+        wall0, t_first = time.time(), None
+        for ch0, ch1, t_rel in self.replay:
+            if t_first is None:
+                t_first = t_rel
+            wait = (t_rel - t_first) - (time.time() - wall0)
+            if wait > 0 and self.params.get("replay_realtime", True):
+                self.stop_event.wait(min(wait, 5.0))
+            yield ch0, ch1, t_rel
+
+    # -- burst: N seconds of CONTIGUOUS I/Q, processing paused ----------------
+    def _burst(self, sdr, applied, roles, seconds, label):
+        fs = applied["sample_rate_hz"]
+        n = int(round(seconds * fs))
+        tag = f"burst_{label}" if label else "burst"
+        outdir = bu.make_run_dir(self.cfg.outdir, tag)
+        t_start = time.time()
+        self.session.mark(f"burst start {seconds:g} s -> {os.path.basename(outdir)}",
+                          kind="burst", path=outdir)
+        self._status("burst", f"BURST: capturing {seconds:g} s contiguous to "
+                              f"{os.path.basename(outdir)} (display paused) ...")
+        sidecar = {
+            "timestamp": datetime.datetime.now().isoformat(),
+            "t_start_unix": t_start,
+            "label": label,
+            "note": "burst capture from the Live Radar tab",
+            "sample_rate_hz": fs,
+            "rf_bandwidth_hz": applied["rf_bandwidth_hz"],
+            "lo_hz": applied["lo_hz"],
+            "gain_control_mode_chan0": applied["gain_control_mode_chan0"],
+            "gain_control_mode_chan1": applied["gain_control_mode_chan1"],
+            "rx_hardwaregain_chan0_db": applied["rx_hardwaregain_chan0_db"],
+            "rx_hardwaregain_chan1_db": applied["rx_hardwaregain_chan1_db"],
+            "duration_s": seconds,
+            "channel_roles": roles.to_dict(),
+            "live_session": os.path.basename(self.session.dir),
+        }
+        for _ in range(self.FLUSH_BUFFERS):
+            sdr.rx()
+        written, files, _interrupted, elapsed = bu.stream_capture(
+            sdr, outdir, n, fs, sidecar, bu.EXFAT_SAFE_MAX_FILE_BYTES)
+        t_end = time.time()
+        # Marks made DURING the burst go into its sidecar with capture-relative
+        # times -- the event window `static --event-start/--event-end` needs.
+        evs = [dict(e, t_rel=round(e["t_unix"] - t_start, 3))
+               for e in self.session.events if t_start <= e["t_unix"] <= t_end
+               and e.get("kind") == "mark"]
+        meta_path = os.path.join(outdir, "capture_meta.json")
+        with open(meta_path) as f:
+            meta = json.load(f)
+        meta["events"] = evs
+        with open(meta_path, "w") as f:
+            json.dump(meta, f, indent=2)
+        msps = written / elapsed / 1e6 if elapsed > 0 else 0.0
+        self.session.mark(f"burst end: {written / fs:.1f} s, {msps:.2f} MSPS effective",
+                          kind="burst", path=outdir, samples=written)
+        warn = ""
+        if written and msps < 0.98 * fs / 1e6:
+            warn = (f"  WARNING: {msps:.2f} MSPS effective, below {fs / 1e6:.2f} -- "
+                    "the link may have dropped samples.")
+        self._status("burst_done", f"Burst saved: {outdir} ({written / fs:.1f} s){warn}")
+
+    # -- main loop ------------------------------------------------------------
     def run(self):
-        cfg, p = self.cfg, self.params
+        cfg, p, ctl = self.cfg, self.params, self.control
+        sdr = None
         try:
-            # rx_buffer_size just needs to be A power of two -- it's the
-            # chunk size libiio hands back per sdr.rx() call internally,
-            # unrelated to p["frame_len"] (how many samples make up one CAF
-            # frame, which the user may reasonably set to a non-power-of-2
-            # like 200000 for a round CIT). capture_samples() loops rx()
-            # calls until frame_len samples are collected regardless.
-            sdr = bu.open_sdr(cfg.uri, cfg.buffer_size)
-            applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, cfg.lo,
-                                      cfg.gain0, cfg.gain1, roles=cfg.roles)
+            if self.replay is not None:
+                applied = self.replay.applied()
+                roles = self.replay.roles
+                frames = self._replay_frames()
+            else:
+                # rx_buffer_size just needs to be A power of two -- it's the
+                # chunk size libiio hands back per sdr.rx() call internally,
+                # unrelated to p["frame_len"], which capture_samples() loops to.
+                sdr = bu.open_sdr(cfg.uri, cfg.buffer_size)
+                applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, cfg.lo,
+                                          cfg.gain0, cfg.gain1, roles=cfg.roles)
+                roles = cfg.roles
+                frames = self._radio_frames(sdr, applied["sample_rate_hz"])
+            base = (os.path.join(cfg.outdir, "replays") if self.replay is not None
+                    else cfg.outdir)
+            self.session = live_session.LiveSession(
+                base, applied, p, roles, label=p.get("label") or None,
+                source="replay" if self.replay is not None else "radio")
+        except SystemExit:
+            # require_hardware() exits the process on a missing pyadi-iio; in a
+            # worker thread that would just end the thread and leave the tab
+            # sitting on "Starting..." forever.
+            self._status("error", f"pyadi-iio / libiio cannot be imported by {sys.executable}.\n\n"
+                                  "Launch the GUI with ./field_day.command, which uses the conda "
+                                  "interpreter that has them. (Replay works in any Python.)")
+            return
         except Exception as e:  # noqa: BLE001
-            self.status_q.put(("error", str(e)))
+            self._status("error", str(e))
             return
         fs = applied["sample_rate_hz"]
-        self.status_q.put(("configured", applied))
-        roles = cfg.roles
+        lo_hz = applied["lo_hz"]
+        self._status("configured", applied)
+        self._status("session", self.session)
 
-        frame_count = 0
+        tbd = dsp.TrackBeforeDetect(n_frames=6, min_hits=4,
+                                    snr_threshold_db=ctl.snr_threshold_db)
+        tbd.set_kinematics(lo_hz, fs)
+        kf = None
+        maxhold = dsp.MaxHold()
+        trail = collections.deque(maxlen=40)
+        frame_count, index = 0, 0
         t_last = time.time()
-        while not self.stop_event.is_set():
-            try:
-                ch0, ch1 = bu.capture_samples(sdr, p["frame_len"])
-            except Exception as e:  # noqa: BLE001
-                self.status_q.put(("error", f"capture failed: {e}"))
-                break
+        t0 = self.session.t0
+        try:
+            while not self.stop_event.is_set():
+                if ctl.burst is not None:
+                    seconds, label = ctl.burst
+                    ctl.burst = None
+                    if sdr is not None:
+                        self._burst(sdr, applied, roles, seconds, label)
+                try:
+                    ch0, ch1, t_frame = next(frames)
+                except StopIteration:
+                    self._status("replay_end", None)
+                    break
+                except Exception as e:  # noqa: BLE001
+                    self._status("error", f"capture failed: {e}")
+                    break
+                # Rounded as the recording stores it, so a replay feeds the
+                # trackers bit-identical times and reproduces the live track.
+                t_rel = round(t_frame if self.replay is not None else t_frame - t0, 4)
+                t_proc = time.time()
 
-            f0, p0_db = welch_psd_db(ch0, fs, nperseg=p["wf_nperseg"])
-            f1, p1_db = welch_psd_db(ch1, fs, nperseg=p["wf_nperseg"])
-            self._put_latest(self.waterfall_q, (f0, p0_db, p1_db))
+                iq_file = None
+                if ctl.record_iq and self.replay is None:
+                    iq_file = self.session.write_iq(index, t_frame, ch0, ch1)
 
-            # ---------------------------------------------------------------
-            # THE fix. This used to be compute_caf(ch0, ch1, ...) -- i.e.
-            # ref=chan0, surv=chan1. On this rig chan0 is the SURVEILLANCE
-            # antenna, so the two were swapped, which puts a real echo at
-            # negative delay while only positive delays were ever read. Roles
-            # now come from the shared ChannelRoles object, so the GUI, the
-            # CLI and every capture sidecar agree.
-            # ---------------------------------------------------------------
-            ref, surv = roles.split(ch0, ch1)
+                f0, p0_db = welch_psd_db(ch0, fs, nperseg=p["wf_nperseg"])
+                _f1, p1_db = welch_psd_db(ch1, fs, nperseg=p["wf_nperseg"])
+                self._put_latest(self.q["waterfall"], (f0, p0_db, p1_db))
 
-            coh = dsp.coherence(ref, surv, fs=fs)
-            self._put_latest(self.coh_q, coh)
+                # ref/surv come from the shared ChannelRoles: chan0 is the
+                # SURVEILLANCE antenna on this rig (see CLAUDE.md), and the old
+                # compute_caf(ch0, ch1) put every real echo at negative delay.
+                ref, surv = roles.split(ch0, ch1)
 
-            # The illuminator's self-ambiguity changes only with the
-            # illuminator, so it is computed once per streaming session rather
-            # than per frame -- it is as expensive as the CAF itself.
-            if self.self_amb is None:
-                self.self_amb = dsp.self_ambiguity(
-                    ref, fs, max_delay_samples=p["max_delay_samples"],
-                    max_doppler_hz=p["max_doppler_hz"])
+                # The illuminator's self-ambiguity changes only with the
+                # illuminator, so it is computed once per session.
+                if self.self_amb is None:
+                    self.self_amb = dsp.self_ambiguity(
+                        ref, fs, max_delay_samples=p["max_delay_samples"],
+                        max_doppler_hz=p["max_doppler_hz"])
 
-            frame = dsp.process_frame(
-                ref, surv, fs, applied["lo_hz"],
-                cancel=p["cancel"], n_taps=p["taps"], n_batches=p["batches"],
-                max_delay_samples=p["max_delay_samples"],
-                max_doppler_hz=p["max_doppler_hz"],
-                self_amb=self.self_amb,
-                mask_kwargs=(dict(dsp.SHORT_RANGE_MASK_KWARGS)
-                             if p.get("short_range") else None),
-            )
-            self._put_latest(self.caf_q, frame)
+                frame = dsp.process_frame(
+                    ref, surv, fs, lo_hz,
+                    cancel=p["cancel"], n_taps=p["taps"], n_batches=p["batches"],
+                    max_delay_samples=p["max_delay_samples"],
+                    max_doppler_hz=p["max_doppler_hz"],
+                    self_amb=self.self_amb,
+                    mask_kwargs=(dict(dsp.SHORT_RANGE_MASK_KWARGS)
+                                 if p.get("short_range") else None),
+                )
+                self._put_latest(self.q["coh"], frame.coherence)
 
-            frame_count += 1
-            now = time.time()
-            if now - t_last > 1.0:
-                self.status_q.put(("rate", frame_count / (now - t_last)))
-                frame_count = 0
-                t_last = now
+                tbd.snr_threshold_db = ctl.snr_threshold_db
+                tbd.scale_to(frame.caf)
+                verdict = tbd.update(frame.detection, t=t_rel)
 
-        del sdr
-        self.status_q.put(("stopped", None))
+                if kf is None or ctl.reset_track:
+                    kf = dsp.RangeDopplerKalman(
+                        lo_hz, fs, doppler_res_hz=frame.caf.doppler_resolution_hz,
+                        snr_threshold_db=ctl.snr_threshold_db,
+                        sigma_accel_m_s2=p["kf_sigma_accel"],
+                        confirm_hits=p["kf_confirm_hits"])
+                    ctl.reset_track = False
+                    trail.clear()
+                kf.snr_threshold_db = ctl.snr_threshold_db
+                kst = kf.update(t_rel, frame.detection)
+                if kst.status != "none":
+                    trail.append((kst.range_m, kst.doppler_hz))
+                else:
+                    trail.clear()
+                maxhold.push(frame.caf)
+
+                det = frame.detection
+                rec = {
+                    "i": index, "t_rel": round(t_rel, 4), "t_unix": t0 + t_rel,
+                    "coherence": frame.coherence.value,
+                    "coherence_lag": frame.coherence.lag,
+                    "cancellation_db": (frame.cancellation.cancellation_db
+                                        if frame.cancellation else None),
+                    "eligible_fraction": frame.mask.eligible_fraction,
+                    "det": ({"delay": det.delay_samples, "range_m": det.range_m,
+                             "doppler_hz": det.doppler_hz, "snr_db": det.snr_db}
+                            if det else None),
+                    "top": live_session.top_peaks(frame),
+                    "snr_threshold_db": ctl.snr_threshold_db,
+                    "tbd": {"confirmed": verdict.confirmed, "reason": verdict.reason},
+                    "kf": kst.to_dict(),
+                    "iq_file": iq_file,
+                    "proc_ms": round((time.time() - t_proc) * 1e3, 1),
+                }
+                self.session.log_frame(rec)
+                self.q["track"].put(rec)
+                self._put_latest(self.q["caf"], LiveFrame(
+                    index, t_rel, frame, verdict, kst, list(trail), lo_hz))
+
+                index += 1
+                frame_count += 1
+                now = time.time()
+                if now - t_last > 1.0:
+                    self._status("rate", {
+                        "fps": frame_count / (now - t_last),
+                        "frames": index,
+                        "recorded_bytes": self.session.bytes_written,
+                        "recorded_frames": len(self.session.frames)})
+                    frame_count = 0
+                    t_last = now
+        finally:
+            out = self.session.close(maxhold)
+            if sdr is not None:
+                del sdr
+            self._status("stopped", out)
 
 
 class WaterfallPanel(ttk.Frame):
@@ -1909,9 +2128,27 @@ class WaterfallPanel(ttk.Frame):
         self.canvas.draw_idle()
 
 
+def _extent(centres):
+    """imshow extent edges for evenly spaced bin centres."""
+    c = np.asarray(centres, dtype=float)
+    step = (c[-1] - c[0]) / max(len(c) - 1, 1) if len(c) > 1 else 1.0
+    return c[0] - step / 2, c[-1] + step / 2
+
+
 class RangeDopplerPanel(ttk.Frame):
-    def __init__(self, parent):
+    """Bistatic range / Doppler map, as passive radars conventionally show it
+    (30hours/blah2's layout): excess bistatic path along x, Doppler up y, and a
+    right-hand axis converting Doppler to bistatic closing rate in km/h -- an
+    exact conversion (dR/dt = -lambda*f_d), no geometry assumed.
+
+    Drawn on top: grey = bins the mask excludes from scoring (direct path,
+    zero-Doppler notch, illuminator structure), white ring = this frame's
+    peak, cyan = the Kalman track and its recent trail.
+    """
+
+    def __init__(self, parent, control):
         super().__init__(parent)
+        self.control = control
         body = ttk.Frame(self)
         body.pack(fill="both", expand=True)
 
@@ -1919,78 +2156,130 @@ class RangeDopplerPanel(ttk.Frame):
         self.ax = self.fig.add_subplot(111)
         self.canvas = FigureCanvasTkAgg(self.fig, master=body)
         self.canvas.get_tk_widget().pack(side="left", fill="both", expand=True)
-        self.im = None
+        self.im = self.mask_im = self.sec = None
+        self._geom = None
 
         side = ttk.Frame(body, padding=12, width=240)
         side.pack(side="left", fill="y")
         ttk.Label(side, text="Per-frame SNR threshold (dB):").pack(anchor="w")
-        self.threshold_var = tk.StringVar(value="12.0")
-        ttk.Entry(side, textvariable=self.threshold_var, width=8).pack(anchor="w", pady=(0, 10))
+        self.threshold_var = tk.StringVar(value=f"{control.snr_threshold_db:g}")
+        ttk.Entry(side, textvariable=self.threshold_var, width=8).pack(anchor="w", pady=(0, 6))
+        ttk.Label(side, text="Display span (dB):").pack(anchor="w")
+        self.span_var = tk.StringVar(value="30")
+        ttk.Entry(side, textvariable=self.span_var, width=8).pack(anchor="w", pady=(0, 6))
+        self.show_mask_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(side, text="Shade masked bins", variable=self.show_mask_var).pack(anchor="w")
 
-        # TARGET is now driven by track-before-detect, not by a single frame.
-        # Every artifact chased on 2026-09-19 could light a single-frame flag;
-        # none of them could persist AND move smoothly, which is what this
-        # requires. Field report rec 8.
-        self.tbd = dsp.TrackBeforeDetect(n_frames=6, min_hits=4, snr_threshold_db=12.0)
-
+        # TARGET is driven by track-before-detect, not by a single frame, and
+        # not by the Kalman filter either (which is an estimator, not a
+        # detector). Every artifact chased on 2026-09-19 could light a
+        # single-frame flag; none could persist AND move smoothly.
         self.target_var = tk.StringVar(value="clear")
         self.target_label = tk.Label(side, textvariable=self.target_var, font=("Menlo", 18, "bold"),
                                       fg="white", bg="#555", width=14)
         self.target_label.pack(pady=6)
-
         self.track_var = tk.StringVar(value="no track yet")
         ttk.Label(side, textvariable=self.track_var, justify="left", wraplength=210,
                   foreground="#555").pack(anchor="w", pady=(0, 8))
-
         self.readout_var = tk.StringVar(value="")
-        ttk.Label(side, textvariable=self.readout_var, justify="left", wraplength=210,
-                  font=("Menlo", 10)).pack(anchor="w", pady=8)
-
+        ttk.Label(side, textvariable=self.readout_var, justify="left", wraplength=220,
+                  font=("Menlo", 10)).pack(anchor="w", pady=4)
         ttk.Label(
             side,
-            text="TARGET requires a peak that\npersists across frames AND\nmoves smoothly. A bright\n"
-                 "static blob is illuminator\nstructure or clutter -- it is\nmasked from scoring and\n"
-                 "will not flag.\n\nThe physical limit still\napplies: if the coherence\n"
-                 "meter reads below 0.5,\ncancellation has nothing to\nwork with and a real weak\n"
-                 "target stays buried.",
+            text="TARGET needs a peak that\npersists AND moves smoothly.\nThe cyan Kalman track is an\n"
+                 "estimate, not a detection:\nit will draw a tentative\ntrack through noise.\n\n"
+                 "Coherence below 0.5 means\ncancellation has nothing to\nwork with; a weak target\n"
+                 "stays buried.",
             foreground="#b00020", justify="left",
-        ).pack(anchor="w", pady=(14, 0))
+        ).pack(anchor="w", pady=(10, 0))
 
-    def push(self, frame):
-        """Render one processed frame. Masking, cancellation and detection all
-        happened in pcr_dsp -- this only draws the result and runs the
-        multi-frame track test."""
-        caf_res, mask_report, det = frame.caf, frame.mask, frame.detection
-        caf_db = 20 * np.log10(caf_res.magnitude + 1e-12)
-        dop, n_delay = caf_res.doppler_hz, len(caf_res.delay_samples)
-        eligible = mask_report.mask
-
-        # Colour scale set from eligible bins only, so the direct-signal patch
-        # and the illuminator's own structure cannot flatten everything else.
-        vmax = float(caf_db[eligible].max()) if eligible.any() else float(caf_db.max())
-
-        if self.im is None:
-            self.im = self.ax.imshow(
-                caf_db.T, aspect="auto", origin="lower", cmap="inferno",
-                extent=[dop[0], dop[-1], 0, n_delay], vmin=vmax - 40, vmax=vmax,
-            )
-            self.ax.set_xlabel("Doppler (Hz)")
-            self.ax.set_ylabel("delay (samples) -- uncalibrated excess path")
-            self.fig.colorbar(self.im, ax=self.ax, label="dB (scaled to eligible bins)")
-        else:
-            self.im.set_data(caf_db.T)
-            self.im.set_extent([dop[0], dop[-1], 0, n_delay])
-            self.im.set_clim(vmax - 40, vmax)
-
+    def _read_threshold(self):
         try:
-            self.tbd.snr_threshold_db = float(self.threshold_var.get())
+            self.control.snr_threshold_db = float(self.threshold_var.get())
         except ValueError:
             pass
-        # Smoothness limits follow the configured search span, so changing the
-        # Doppler window doesn't silently change what counts as "a jump".
-        self.tbd.scale_to(caf_res)
 
-        verdict = self.tbd.update(det)
+    def _setup_axes(self, caf_res, lo_hz, scale, unit):
+        self.fig.clear()
+        self.ax = self.fig.add_subplot(111)
+        self.ax.set_xlabel(f"bistatic range -- excess path ({unit})")
+        self.ax.set_ylabel("Doppler (Hz)")
+        lam = dsp.C_M_S / lo_hz
+        # Positive Doppler = approaching = excess path shrinking.
+        self.sec = self.ax.secondary_yaxis(
+            "right", functions=(lambda f: f * lam * 3.6, lambda v: v / (lam * 3.6)))
+        self.sec.set_ylabel("bistatic closing rate (km/h)")
+        self.im = None
+        self.mask_im = None
+        (self.peak_pt,) = self.ax.plot([], [], "o", ms=13, mfc="none", mec="white", mew=1.8)
+        (self.trail_ln,) = self.ax.plot([], [], "-", color="#00e5ff", lw=1.5, alpha=0.8)
+        (self.kf_pt,) = self.ax.plot([], [], "P", ms=11, color="#00e5ff", mec="black", mew=0.8)
+        self.status_txt = self.ax.text(0.01, 0.99, "", transform=self.ax.transAxes, va="top",
+                                       ha="left", color="white", fontsize=9, family="monospace",
+                                       bbox=dict(facecolor="black", alpha=0.45, lw=0))
+
+    def push(self, lf):
+        """Render one LiveFrame. All processing and tracking happened in the
+        worker; this only draws."""
+        self._read_threshold()
+        frame = lf.frame
+        caf_res, mask_report, det, kst = frame.caf, frame.mask, frame.detection, lf.kf
+        caf_db = 20 * np.log10(caf_res.magnitude + 1e-12)
+        eligible = mask_report.mask
+        dop = caf_res.doppler_hz
+        rng_m = caf_res.range_m()
+        scale, unit = (1e3, "km") if rng_m[-1] > 3000 else (1.0, "m")
+
+        geom = (caf_db.shape, float(dop[0]), float(dop[-1]), float(rng_m[-1]), round(lf.lo_hz))
+        if geom != self._geom:
+            self._setup_axes(caf_res, lf.lo_hz, scale, unit)
+            self._geom = geom
+        x0, x1 = _extent(rng_m / scale)
+        y0, y1 = _extent(dop)
+        extent = [x0, x1, y0, y1]
+
+        try:
+            span = max(5.0, float(self.span_var.get()))
+        except ValueError:
+            span = 30.0
+        # Colour scale from ELIGIBLE bins only, so the direct-signal patch and
+        # the illuminator's own structure cannot flatten everything else.
+        vmax = float(caf_db[eligible].max()) if eligible.any() else float(caf_db.max())
+        if self.im is None:
+            self.im = self.ax.imshow(caf_db, aspect="auto", origin="lower", cmap="inferno",
+                                     extent=extent, vmin=vmax - span, vmax=vmax,
+                                     interpolation="nearest")
+            self.fig.colorbar(self.im, ax=self.ax, pad=0.12,
+                              label="dB (scaled to eligible bins)")
+            rgba = np.zeros(caf_db.shape + (4,))
+            self.mask_im = self.ax.imshow(rgba, aspect="auto", origin="lower", extent=extent,
+                                          interpolation="nearest")
+        else:
+            self.im.set_data(caf_db)
+            self.im.set_clim(vmax - span, vmax)
+        rgba = np.zeros(caf_db.shape + (4,))
+        if self.show_mask_var.get():
+            rgba[~eligible] = (0.55, 0.55, 0.6, 0.55)
+        self.mask_im.set_data(rgba)
+
+        if det is not None:
+            self.peak_pt.set_data([det.range_m / scale], [det.doppler_hz])
+        else:
+            self.peak_pt.set_data([], [])
+        if kst.status != "none" and lf.trail:
+            tr = np.array(lf.trail)
+            self.trail_ln.set_data(tr[:, 0] / scale, tr[:, 1])
+            self.kf_pt.set_data([kst.range_m / scale], [kst.doppler_hz])
+            self.kf_pt.set_alpha(1.0 if kst.confirmed else 0.45)
+        else:
+            self.trail_ln.set_data([], [])
+            self.kf_pt.set_data([], [])
+        self.ax.set_xlim(x0, x1)
+        self.ax.set_ylim(y0, y1)
+        self.status_txt.set_text(f"frame {lf.index}  t={lf.t_rel:6.1f} s  "
+                                 f"coh {frame.coherence.value:.2f}")
+
+        verdict = lf.verdict
         if verdict.confirmed:
             self.target_var.set("TARGET")
             self.target_label.configure(bg="#0a7a2f")
@@ -1999,21 +2288,162 @@ class RangeDopplerPanel(ttk.Frame):
             self.target_label.configure(bg="#555")
         self.track_var.set(verdict.reason)
 
-        canc = (f"cancellation: {frame.cancellation.cancellation_db:.1f} dB\n"
-                if frame.cancellation else "")
+        lines = [f"coherence: {frame.coherence.value:.3f}"]
+        if frame.cancellation:
+            lines.append(f"cancellation: {frame.cancellation.cancellation_db:.1f} dB")
         if det is not None:
-            self.readout_var.set(
-                f"coherence: {frame.coherence.value:.3f}\n" + canc +
-                f"peak SNR: {det.snr_db:.1f} dB\n"
-                f"Doppler: {det.doppler_hz:+.0f} Hz\n"
-                f"approx velocity: {det.velocity_m_s:+.1f} m/s\n"
-                f"delay: {det.delay_samples} samples\n"
-                f"excess path: {det.range_m:.0f} m\n"
-                f"eligible bins: {mask_report.eligible_fraction:.0%}"
-            )
+            lines += [f"peak SNR: {det.snr_db:.1f} dB",
+                      f"peak: {det.range_m:.0f} m, {det.doppler_hz:+.0f} Hz",
+                      f"      {det.doppler_hz * dsp.C_M_S / lf.lo_hz * 3.6:+.0f} km/h closing"]
         else:
-            self.readout_var.set(f"coherence: {frame.coherence.value:.3f}\n" + canc +
-                                 "no eligible peak this frame")
+            lines.append("no eligible peak this frame")
+        if kst.status != "none":
+            lines += [f"Kalman ({kst.status}):",
+                      f"  R  {kst.range_m:6.0f} +/- {kst.sigma_range_m:.0f} m",
+                      f"  fd {kst.doppler_hz:+6.1f} +/- {kst.sigma_doppler_hz:.1f} Hz",
+                      f"  {-kst.range_rate_m_s * 3.6:+.1f} km/h closing"]
+        lines.append(f"eligible bins: {mask_report.eligible_fraction:.0%}")
+        self.readout_var.set("\n".join(lines))
+        self.canvas.draw_idle()
+
+
+class TrackPanel(ttk.Frame):
+    """Kalman track against time: range, Doppler, and SNR with coherence.
+
+    Grey dots are every frame's raw peak, black dots the ones above the SNR
+    threshold, the line the Kalman estimate (solid when confirmed, dotted
+    while tentative) with a +/-2 sigma band. Vertical lines are your event
+    marks -- which is what makes a pass readable afterwards: did the track
+    appear when you pressed "target in", with the Doppler sign of the
+    direction the car was going?
+    """
+
+    def __init__(self, parent, control):
+        super().__init__(parent)
+        self.control = control
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True)
+        self.fig = Figure(figsize=(8, 6.5), dpi=100)
+        self.ax_r, self.ax_f, self.ax_s = self.fig.subplots(3, 1, sharex=True)
+        self.fig.subplots_adjust(left=0.1, right=0.9, top=0.95, bottom=0.08, hspace=0.12)
+        self.canvas = FigureCanvasTkAgg(self.fig, master=body)
+        self.canvas.get_tk_widget().pack(side="left", fill="both", expand=True)
+
+        side = ttk.Frame(body, padding=12)
+        side.pack(side="left", fill="y")
+        self.vars = {}
+        for key, label, default in (("kf_sigma_accel", "Accel noise (m/s^2):", "4.0"),
+                                    ("kf_confirm_hits", "Hits to confirm:", "3"),
+                                    ("window_s", "Window (s):", "120")):
+            ttk.Label(side, text=label).pack(anchor="w")
+            v = tk.StringVar(value=default)
+            ttk.Entry(side, textvariable=v, width=8).pack(anchor="w", pady=(0, 6))
+            self.vars[key] = v
+        ttk.Label(side, text="(first two apply on Start)", foreground="#555").pack(anchor="w")
+        ttk.Button(side, text="Reset track", command=self.on_reset).pack(anchor="w", pady=10)
+        self.readout_var = tk.StringVar(value="no track")
+        ttk.Label(side, textvariable=self.readout_var, font=("Menlo", 10), justify="left",
+                  wraplength=230).pack(anchor="w", pady=8)
+        self.recs, self.events = [], []
+        self._dirty = False
+        self._last_draw = 0.0
+
+    def on_reset(self):
+        self.control.reset_track = True
+
+    def kalman_params(self):
+        return dict(kf_sigma_accel=float(self.vars["kf_sigma_accel"].get()),
+                    kf_confirm_hits=int(self.vars["kf_confirm_hits"].get()))
+
+    def reset(self, events=()):
+        self.recs, self.events = [], list(events)
+        self._dirty = True
+
+    def add(self, rec):
+        self.recs.append(rec)
+        self._dirty = True
+
+    def add_event(self, ev):
+        self.events.append(ev)
+        self._dirty = True
+
+    def redraw(self, force=False):
+        if not self._dirty or (not force and time.time() - self._last_draw < 0.8):
+            return
+        self._dirty = False
+        self._last_draw = time.time()
+        try:
+            window = float(self.vars["window_s"].get())
+        except ValueError:
+            window = 120.0
+        recs = self.recs
+        t_end = recs[-1]["t_rel"] if recs else 0.0
+        recs = [r for r in recs if r["t_rel"] >= t_end - window]
+        for ax in (self.ax_r, self.ax_f, self.ax_s):
+            ax.clear()
+            ax.grid(alpha=0.25)
+        self.ax_r.set_ylabel("bistatic range (m)")
+        self.ax_f.set_ylabel("Doppler (Hz)")
+        self.ax_s.set_ylabel("peak SNR (dB)")
+        self.ax_s.set_xlabel("time since Start (s)")
+        if hasattr(self, "_ax_coh"):
+            self._ax_coh.remove()
+        self._ax_coh = self.ax_s.twinx()
+        self._ax_coh.set_ylabel("coherence", color="#1f6feb")
+        self._ax_coh.set_ylim(0, 1)
+
+        if recs:
+            t = np.array([r["t_rel"] for r in recs])
+            thr = recs[-1]["snr_threshold_db"]
+            has = np.array([r["det"] is not None for r in recs])
+            dr = np.array([r["det"]["range_m"] if r["det"] else np.nan for r in recs])
+            df = np.array([r["det"]["doppler_hz"] if r["det"] else np.nan for r in recs])
+            ds = np.array([r["det"]["snr_db"] if r["det"] else np.nan for r in recs])
+            above = has & (ds >= thr)
+            for ax, y in ((self.ax_r, dr), (self.ax_f, df)):
+                ax.plot(t[~above], y[~above], ".", color="#bbb", ms=4)
+                ax.plot(t[above], y[above], ".", color="black", ms=5)
+            self.ax_s.plot(t, ds, ".", color="#444", ms=4)
+            self.ax_s.axhline(thr, color="#b00020", lw=1, ls="--")
+            self._ax_coh.plot(t, [r["coherence"] for r in recs], "-", color="#1f6feb", lw=1)
+            self._ax_coh.axhline(dsp.COHERENCE_GO_NOGO, color="#1f6feb", lw=0.8, ls=":")
+
+            kf = [r["kf"] for r in recs]
+            st = np.array([k["status"] for k in kf])
+            kr = np.array([k["range_m"] if k["range_m"] is not None else np.nan for k in kf])
+            kd = np.array([k["doppler_hz"] if k["doppler_hz"] is not None else np.nan for k in kf])
+            sr = np.array([k["sigma_range_m"] if k["sigma_range_m"] is not None else np.nan for k in kf])
+            sd = np.array([k["sigma_doppler_hz"] if k["sigma_doppler_hz"] is not None else np.nan
+                           for k in kf])
+            conf = np.isin(st, ("confirmed", "coasting"))
+            tent = st == "tentative"
+            for ax, y, s in ((self.ax_r, kr, sr), (self.ax_f, kd, sd)):
+                ax.plot(t, np.where(conf, y, np.nan), "-", color="#00a3b5", lw=2)
+                ax.plot(t, np.where(tent, y, np.nan), ":", color="#e08a00", lw=1.5)
+                ax.fill_between(t, np.where(conf, y - 2 * s, np.nan),
+                                np.where(conf, y + 2 * s, np.nan), color="#00a3b5", alpha=0.18)
+            self.ax_s.set_xlim(max(0.0, t_end - window), max(t_end, 1.0))
+
+            last = kf[-1]
+            if last["status"] != "none":
+                self.readout_var.set(
+                    f"track #{last['track_id']} {last['status']}\n"
+                    f"R   {last['range_m']:7.0f} +/- {last['sigma_range_m']:.0f} m\n"
+                    f"fd  {last['doppler_hz']:+7.1f} +/- {last['sigma_doppler_hz']:.1f} Hz\n"
+                    f"    {-last['range_rate_m_s'] * 3.6:+7.1f} km/h closing\n"
+                    f"hits {last['hits']}  misses {last['misses']}")
+            else:
+                self.readout_var.set("no track")
+
+        for ev in self.events:
+            if ev.get("kind") == "system":
+                continue
+            tx = ev["t_rel"]
+            colour = "#7a3cff" if ev.get("kind") == "burst" else "#0a7a2f"
+            for ax in (self.ax_r, self.ax_f, self.ax_s):
+                ax.axvline(tx, color=colour, lw=1, alpha=0.8)
+            self.ax_r.annotate(ev["text"][:28], (tx, 1.0), xycoords=("data", "axes fraction"),
+                               rotation=90, va="top", ha="right", fontsize=7, color=colour)
         self.canvas.draw_idle()
 
 
@@ -2066,32 +2496,38 @@ class CoherenceMeter(ttk.Frame):
         self.detail_var.set(detail)
 
 
+def _safe_label(text):
+    return "".join(c if (c.isalnum() or c in "-_") else "-" for c in text.strip())[:40]
+
+
 class LiveRadarTab(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent)
         self.app = app
         self.worker = None
         self.stop_event = None
-        self.waterfall_q = queue.Queue(maxsize=1)
-        self.caf_q = queue.Queue(maxsize=1)
-        self.coh_q = queue.Queue(maxsize=1)
-        self.status_q = queue.Queue()
+        self.session = None
+        self.control = LiveControl()
+        self.queues = {"waterfall": queue.Queue(maxsize=1), "caf": queue.Queue(maxsize=1),
+                       "coh": queue.Queue(maxsize=1), "status": queue.Queue(),
+                       "track": queue.Queue()}
 
         controls = ttk.Frame(self, padding=8)
         controls.pack(fill="x")
-
         self.param_vars = {}
 
-        def field(c, label, key, default, width=10):
-            ttk.Label(controls, text=label).pack(side="left", padx=(10, 2))
+        def field(parent_, label, key, default, width=10):
+            ttk.Label(parent_, text=label).pack(side="left", padx=(10, 2))
             v = tk.StringVar(value=str(default))
-            ttk.Entry(controls, textvariable=v, width=width).pack(side="left")
+            ttk.Entry(parent_, textvariable=v, width=width).pack(side="left")
             self.param_vars[key] = v
 
         self.start_btn = ttk.Button(controls, text="Start Live", command=self.on_start)
         self.start_btn.pack(side="left")
-        self.stop_btn = ttk.Button(controls, text="Stop Live", command=self.on_stop, state="disabled")
+        self.stop_btn = ttk.Button(controls, text="Stop", command=self.on_stop, state="disabled")
         self.stop_btn.pack(side="left", padx=(6, 0))
+        self.replay_btn = ttk.Button(controls, text="Replay capture...", command=self.on_replay)
+        self.replay_btn.pack(side="left", padx=(6, 0))
 
         field(controls, "Frame (samples):", "frame_len", 500000)
         field(controls, "Max Doppler (Hz):", "max_doppler_hz", 2000)
@@ -2101,14 +2537,14 @@ class LiveRadarTab(ttk.Frame):
         # different geometry. At 10 MSPS one delay bin is 30 m, so the aircraft
         # preset's 3-bin direct-path mask erases a short-range target outright,
         # and the 300-bin / +/-2000 Hz window searches 47x more bins than a car
-        # can occupy. Ticking this rewrites both fields and switches the mask.
+        # can occupy. Ticking this rewrites the fields and switches the mask.
         self.short_range_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(controls, text="Short range (car/drone)",
                         variable=self.short_range_var,
                         command=self._on_short_range_toggle).pack(side="left", padx=(12, 0))
 
         self.short_range_note = ttk.Label(self, text="", foreground="#a8660d",
-                                          wraplength=900, justify="left",
+                                          wraplength=1100, justify="left",
                                           padding=(10, 2))
         self.short_range_note.pack(fill="x")
 
@@ -2125,8 +2561,39 @@ class LiveRadarTab(ttk.Frame):
         self.param_vars["batches"] = tk.StringVar(value="8")
         ttk.Entry(cancel_row, textvariable=self.param_vars["batches"], width=6).pack(side="left")
 
+        # --- field recording: everything needed to improve this at home -----
+        rec_row = ttk.LabelFrame(self, text="Field recording", padding=(8, 4))
+        rec_row.pack(fill="x", padx=8, pady=(6, 0))
+        self.record_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(rec_row, text="Record raw I/Q", variable=self.record_var,
+                        command=self._on_record_toggle).pack(side="left")
+        ttk.Label(rec_row, text="Session label:").pack(side="left", padx=(10, 2))
+        self.label_var = tk.StringVar(value="")
+        ttk.Entry(rec_row, textvariable=self.label_var, width=12).pack(side="left")
+        ttk.Label(rec_row, text="Note:").pack(side="left", padx=(12, 2))
+        self.note_var = tk.StringVar(value="")
+        note_entry = ttk.Entry(rec_row, textvariable=self.note_var, width=30)
+        note_entry.pack(side="left")
+        note_entry.bind("<Return>", lambda _e: self.on_mark())
+        self.mark_btns = [ttk.Button(rec_row, text="Mark", command=self.on_mark),
+                          ttk.Button(rec_row, text="Target IN",
+                                     command=lambda: self.on_mark("TARGET IN")),
+                          ttk.Button(rec_row, text="Target OUT",
+                                     command=lambda: self.on_mark("TARGET OUT"))]
+        for b in self.mark_btns:
+            b.pack(side="left", padx=(4, 0))
+        ttk.Label(rec_row, text="Burst (s):").pack(side="left", padx=(14, 2))
+        self.burst_var = tk.StringVar(value="10")
+        ttk.Entry(rec_row, textvariable=self.burst_var, width=5).pack(side="left")
+        self.burst_btn = ttk.Button(rec_row, text="Burst capture", command=self.on_burst)
+        self.burst_btn.pack(side="left", padx=(4, 0))
+        self._set_session_buttons(False)
+
         self.status_var = tk.StringVar(value="Not streaming.")
         ttk.Label(self, textvariable=self.status_var, font=("Menlo", 11)).pack(anchor="w", padx=12)
+        self.session_var = tk.StringVar(value="")
+        ttk.Label(self, textvariable=self.session_var, font=("Menlo", 10),
+                  foreground="#555").pack(anchor="w", padx=12)
 
         self.coherence_meter = CoherenceMeter(self)
         self.coherence_meter.pack(fill="x", padx=6, pady=(4, 0))
@@ -2134,10 +2601,14 @@ class LiveRadarTab(ttk.Frame):
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True)
         self.waterfall_panel = WaterfallPanel(nb, app.cfg.roles)
-        self.rd_panel = RangeDopplerPanel(nb)
-        nb.add(self.waterfall_panel, text="Waterfall")
+        self.rd_panel = RangeDopplerPanel(nb, self.control)
+        self.track_panel = TrackPanel(nb, self.control)
         nb.add(self.rd_panel, text="Range-Doppler")
+        nb.add(self.track_panel, text="Track (Kalman)")
+        nb.add(self.waterfall_panel, text="Waterfall")
+        self.view_nb = nb
 
+    # -- settings -----------------------------------------------------------
     def _on_short_range_toggle(self):
         """Rewrite the search fields so what is applied is what is displayed.
 
@@ -2148,14 +2619,26 @@ class LiveRadarTab(ttk.Frame):
         """
         g = self.param_vars
         if self.short_range_var.get():
-            self._saved_search = (g["max_doppler_hz"].get(), g["max_delay_samples"].get())
+            self._saved_search = (g["max_doppler_hz"].get(), g["max_delay_samples"].get(),
+                                  g["batches"].get())
             g["max_doppler_hz"].set(str(int(dsp.SHORT_RANGE_SEARCH["max_doppler_hz"])))
             g["max_delay_samples"].set(str(int(dsp.SHORT_RANGE_SEARCH["max_delay_samples"])))
+            g["batches"].set(str(self._short_range_batches()))
         else:
-            saved = getattr(self, "_saved_search", ("2000", "300"))
+            saved = getattr(self, "_saved_search", ("2000", "300", "8"))
             g["max_doppler_hz"].set(saved[0])
             g["max_delay_samples"].set(saved[1])
+            g["batches"].set(saved[2])
         self._refresh_short_range_note()
+
+    def _short_range_batches(self):
+        """ECA-B batches that cannot cancel or mirror a car's Doppler."""
+        try:
+            n = int(self.param_vars["frame_len"].get())
+        except ValueError:
+            n = 500_000
+        return dsp.eca_b_max_batches(n, self.app.cfg.sample_rate,
+                                     dsp.SHORT_RANGE_MASK_KWARGS["zero_doppler_hz"])
 
     def _refresh_short_range_note(self):
         """Say plainly what this geometry can and cannot see, in km/h."""
@@ -2164,24 +2647,23 @@ class LiveRadarTab(ttk.Frame):
         if not self.short_range_var.get():
             self.short_range_note.config(text="")
             return
-        lo = float(self.cfg.applied.get("lo_hz", DEFAULT_LO_HZ))
+        cfg = self.app.cfg
         notch = dsp.SHORT_RANGE_MASK_KWARGS["zero_doppler_hz"]
-        floor_kmh = dsp.speed_for_doppler_m_s(notch, lo) * 3.6
+        floor_kmh = dsp.speed_for_doppler_m_s(notch, cfg.lo) * 3.6
         self.short_range_note.config(
-            text=(f"Short range: 1 delay bin = {dsp.delay_bin_m(self.cfg.applied.get('sample_rate_hz', 10e6)):.0f} m; "
+            text=(f"Short range: 1 delay bin = {dsp.delay_bin_m(cfg.sample_rate):.0f} m; "
                   f"targets slower than {floor_kmh:.0f} km/h are inside the "
-                  f"{notch:.0f} Hz clutter notch and cannot be seen. "
-                  f"Park the target AWAY from the illuminator direction: "
-                  f"backscatter doubles excess path and drops it further down "
+                  f"{notch:.0f} Hz clutter notch and cannot be seen. ECA-B batches "
+                  f"capped at {self._short_range_batches()} so the canceller cannot eat or "
+                  f"mirror a slow car's Doppler. Park the target AWAY from the illuminator "
+                  f"direction: backscatter doubles excess path and drops it further down "
                   f"the ambiguity skirt."))
 
     def _read_params(self):
         g = self.param_vars
-        # No n_doppler field any more: the CAF's Doppler grid is an FFT of the
-        # frame, so its resolution is 1/CIT and its bin count follows from the
-        # frame length. The old free-choice linspace could imply a finer
-        # resolution than the integration time actually supported.
-        return dict(
+        # No n_doppler field: the CAF's Doppler grid is an FFT of the frame, so
+        # its resolution is 1/CIT and its bin count follows from frame length.
+        p = dict(
             frame_len=int(g["frame_len"].get()),
             max_doppler_hz=float(g["max_doppler_hz"].get()),
             max_delay_samples=int(g["max_delay_samples"].get()),
@@ -2190,28 +2672,77 @@ class LiveRadarTab(ttk.Frame):
             batches=int(g["batches"].get()),
             wf_nperseg=256,
             short_range=bool(self.short_range_var.get()),
+            label=_safe_label(self.label_var.get()),
         )
+        if p["short_range"] and p["cancel"] == "eca-b":
+            cap = self._short_range_batches()
+            if p["batches"] > cap:
+                p["batches"] = cap
+                g["batches"].set(str(cap))     # displayed == applied
+        p.update(self.track_panel.kalman_params())
+        return p
 
-    def on_start(self):
+    def _set_session_buttons(self, live):
+        for b in self.mark_btns:
+            b.configure(state="normal" if live else "disabled")
+        self.burst_btn.configure(state="normal" if live and self.worker is not None
+                                 and self.worker.replay is None else "disabled")
+
+    def _on_record_toggle(self):
+        self.control.record_iq = bool(self.record_var.get())
+        if self.session is not None:
+            self.session.mark("raw I/Q recording " +
+                              ("ON" if self.control.record_iq else "OFF"), kind="system")
+
+    # -- start / stop / replay -------------------------------------------------
+    def _start(self, replay=None):
         try:
             params = self._read_params()
         except ValueError as e:
             messagebox.showerror("Input error", str(e))
             return
-        if not self.app.hw_busy.try_acquire("Live Radar"):
+        if replay is None and not self.app.hw_busy.try_acquire("Live Radar"):
             messagebox.showwarning("Hardware busy", f"Board is busy with '{self.app.hw_busy.label}'.")
             return
-
+        self.control.record_iq = bool(self.record_var.get())
+        self.control.burst = None
+        self.control.reset_track = False
         self.stop_event = threading.Event()
         self.coherence_meter.reset()
-        self.rd_panel.tbd.reset()
-        self.worker = LiveStreamWorker(self.app.cfg, params, self.waterfall_q, self.caf_q,
-                                        self.status_q, self.stop_event, self.coh_q)
+        for q in self.queues.values():
+            while not q.empty():
+                q.get_nowait()
+        self.track_panel.reset(replay.events() if replay is not None else ())
+        self.worker = LiveStreamWorker(self.app.cfg, params, self.queues,
+                                       self.stop_event, self.control, replay=replay)
         self.worker.start()
         self.start_btn.configure(state="disabled")
+        self.replay_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
-        self.status_var.set("Starting...")
+        self.status_var.set("Starting..." if replay is None
+                            else f"Replaying {replay.dir} ({len(replay)} frames) ...")
         self.after(100, self.poll)
+
+    def on_start(self):
+        self._start()
+
+    def on_replay(self, capture_dir=None):
+        """Play a recorded capture through the same display and trackers."""
+        if capture_dir is None:
+            capture_dir = filedialog.askdirectory(
+                title="Choose a capture directory (live_*, burst_*, capture_*)",
+                initialdir=os.path.abspath(self.app.cfg.outdir))
+        if not capture_dir:
+            return
+        try:
+            n = int(self.param_vars["frame_len"].get())
+            replay = live_session.CaptureReplay(capture_dir, frame_len=n)
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("Replay", f"Cannot replay {capture_dir}:\n{e}")
+            return
+        if replay.meta.get("frames"):
+            self.param_vars["frame_len"].set(str(replay.frame_len))   # frames are fixed
+        self._start(replay=replay)
 
     def on_stop(self):
         if self.stop_event is not None:
@@ -2219,57 +2750,116 @@ class LiveRadarTab(ttk.Frame):
         self.stop_btn.configure(state="disabled")
         self.status_var.set("Stopping...")
 
+    def on_mark(self, text=None):
+        if self.session is None:
+            return
+        text = text or self.note_var.get().strip() or "mark"
+        ev = self.session.mark(text)
+        self.track_panel.add_event(ev)
+        if text == self.note_var.get().strip():
+            self.note_var.set("")
+        self.session_var.set(f"marked at t={ev['t_rel']:.1f} s: {text}")
+
+    def on_burst(self):
+        try:
+            seconds = float(self.burst_var.get())
+        except ValueError:
+            messagebox.showerror("Burst", "Burst length must be a number of seconds.")
+            return
+        if seconds > bu.RELIABLE_CAPTURE_SECONDS:
+            messagebox.showerror(
+                "Burst", f"Keep bursts at or under {bu.RELIABLE_CAPTURE_SECONDS:g} s -- longer "
+                         "captures failed twice on 2026-09-19. Take several instead.")
+            return
+        self.control.burst = (seconds, _safe_label(self.label_var.get()))
+        self.burst_btn.configure(state="disabled")
+
+    # -- GUI loop --------------------------------------------------------------
+    def _free_gb(self):
+        try:
+            return shutil.disk_usage(os.path.abspath(self.app.cfg.outdir)).free / 1e9
+        except OSError:
+            return float("nan")
+
     def poll(self):
+        q = self.queues
         try:
             while True:
-                kind, payload = self.status_q.get_nowait()
+                kind, payload = q["status"].get_nowait()
                 if kind == "configured":
                     self.status_var.set(f"Streaming: LO {payload['lo_hz']/1e6:.3f} MHz, "
                                          f"fs {payload['sample_rate_hz']/1e6:.2f} MSPS")
+                elif kind == "session":
+                    self.session = payload
+                    self._set_session_buttons(True)
+                    self.session_var.set(f"Session: {payload.dir}")
                 elif kind == "rate":
-                    self.status_var.set(self.status_var.get().split(" | ")[0] + f" | {payload:.2f} frames/s")
+                    base = self.status_var.get().split(" | ")[0]
+                    rec = ""
+                    if self.worker is not None and self.worker.replay is None:
+                        rec = (f" | recorded {payload['recorded_frames']} frames, "
+                               f"{payload['recorded_bytes'] / 1e9:.2f} GB"
+                               f" | {self._free_gb():.0f} GB free")
+                    self.status_var.set(f"{base} | {payload['fps']:.2f} frames/s | "
+                                        f"frame {payload['frames']}{rec}")
+                elif kind == "burst":
+                    self.status_var.set(payload)
+                elif kind == "burst_done":
+                    self.session_var.set(payload)
+                    self._set_session_buttons(True)
+                elif kind == "replay_end":
+                    self.session_var.set("Replay finished.")
                 elif kind == "error":
                     messagebox.showerror("Live Radar error", payload)
-                    self._finish()
-                    return
+                    if self.session is None and not (self.worker and self.worker.is_alive()):
+                        self._finish()
+                        return
                 elif kind == "stopped":
-                    self._finish()
+                    self._finish(payload)
                     return
         except queue.Empty:
             pass
 
         try:
-            f0, p0_db, p1_db = self.waterfall_q.get_nowait()
+            f0, p0_db, p1_db = q["waterfall"].get_nowait()
             self.waterfall_panel.push(f0, p0_db, p1_db)
         except queue.Empty:
             pass
-
         try:
-            self.coherence_meter.push(self.coh_q.get_nowait())
+            self.coherence_meter.push(q["coh"].get_nowait())
         except queue.Empty:
             pass
-
         try:
-            self.rd_panel.push(self.caf_q.get_nowait())
+            while True:
+                self.track_panel.add(q["track"].get_nowait())
         except queue.Empty:
             pass
+        try:
+            self.rd_panel.push(q["caf"].get_nowait())
+        except queue.Empty:
+            pass
+        self.track_panel.redraw()
+        self.after(150, self.poll)
 
-        if self.stop_event is not None and not self.stop_event.is_set():
-            self.after(150, self.poll)
-        elif self.worker is not None and self.worker.is_alive():
-            self.after(150, self.poll)
-
-    def _finish(self):
+    def _finish(self, session_dir=None):
+        was_replay = self.worker is not None and self.worker.replay is not None
+        self.track_panel.redraw(force=True)
         self.start_btn.configure(state="normal")
+        self.replay_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
+        self.session = None
+        self._set_session_buttons(False)
         self.status_var.set("Stopped.")
-        self.app.hw_busy.release()
+        if session_dir:
+            self.session_var.set(f"Saved session: {session_dir}")
+        if not was_replay:
+            self.app.hw_busy.release()
 
     def shutdown(self):
         if self.stop_event is not None:
             self.stop_event.set()
         if self.worker is not None:
-            self.worker.join(timeout=3)
+            self.worker.join(timeout=5)
 
 
 # =============================================================================

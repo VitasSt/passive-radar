@@ -1725,6 +1725,25 @@ def cmd_analyze(args):
                             if args.short_range else 2000.0)
 
     frame = int(args.frame_samples)
+    explicit = getattr(args, "explicitly_set", set())
+    # A Live-tab recording is contiguous FRAMES with GAPS between them. A CAF
+    # frame that straddled a gap would correlate across a time jump, so the
+    # frame length is the recorded one, and frame times are the recorded ones.
+    frame_times = None
+    if meta.get("contiguous") is False:
+        rec_len = meta.get("frame_len")
+        if not rec_len:
+            raise BringUpError(f"{args.capture!r} is a live recording with mixed frame "
+                               "lengths; replay it in the GUI instead.")
+        if "frame_samples" in explicit and frame != int(rec_len):
+            raise BringUpError(
+                f"{args.capture!r} was recorded live as separate {rec_len:,}-sample frames "
+                f"with gaps between them; --frame-samples {frame:,} would straddle a gap. "
+                "Drop the flag (the recorded length is used automatically).")
+        frame = int(rec_len)
+        frame_times = [float(fr["t_rel"]) for fr in meta["frames"]]
+        print(f"  LIVE recording: {len(frame_times)} separate {frame:,}-sample frames with "
+              "gaps between them; using the recorded frame length and times")
     n_frames = min(int(args.frames), max(1, total // frame))
     print(f"  {total:,} samples ({total / fs:.1f} s) at {fs / 1e6:.3f} MSPS, LO {lo_hz / 1e6:.3f} MHz")
     print(f"  {roles.describe()}")
@@ -1733,6 +1752,17 @@ def cmd_analyze(args):
               "wiring for this rig -- pass --ref-chan to override)")
     print(f"  analysing {n_frames} frame(s) of {frame:,} samples "
           f"({frame / fs * 1e3:.1f} ms each)")
+    for ev in meta.get("events", []):
+        if ev.get("kind") != "system":
+            print(f"  event mark  t={ev['t_rel']:7.2f} s  {ev['text']}")
+    # ECA-B batches that would cancel or mirror a slow car's Doppler (see
+    # pcr_dsp.eca_b_max_batches) are capped in short-range mode unless asked for.
+    if args.short_range and args.cancel == "eca-b" and "batches" not in explicit:
+        cap = dsp.eca_b_max_batches(frame, fs, dsp.SHORT_RANGE_MASK_KWARGS["zero_doppler_hz"])
+        if args.batches > cap:
+            print(f"  ECA-B batches {args.batches} -> {cap}: shorter batches cancel a slow "
+                  "target's Doppler and leave a mirror image (pass --batches to override)")
+            args.batches = cap
 
     # --- self-ambiguity, once per capture ---------------------------------
     ch0, ch1, _ = dsp.load_capture(args.capture, max_samples=frame)
@@ -1761,7 +1791,10 @@ def cmd_analyze(args):
     # --- per-frame chain ---------------------------------------------------
     tbd = dsp.TrackBeforeDetect(n_frames=max(4, n_frames), min_hits=max(3, n_frames // 2),
                                 snr_threshold_db=args.snr_threshold)
+    tbd.set_kinematics(lo_hz, fs)
     tbd_scaled = False
+    kf = None
+    kf_confirmed = 0
     maxhold = dsp.MaxHold()
     _probe = dsp.process_frame(
         ref, surv, fs, lo_hz,
@@ -1840,7 +1873,8 @@ def cmd_analyze(args):
             print("    so this is the reference-antenna problem, measured at the geometry")
             print("    that makes it worst. Fix the antenna before spending a field day.")
     print(f"\nPer-frame chain (cancellation: {args.cancel}):")
-    print(f"  {'#':>3} {'coh':>6} {'cancel':>8} {'delay':>7} {'doppler':>9} {'snr':>7}  track")
+    print(f"  {'#':>3} {'t (s)':>7} {'coh':>6} {'cancel':>8} {'delay':>7} {'doppler':>9} "
+          f"{'snr':>7}  track  kalman")
     rows = []
     verdict = None
     for i in range(n_frames):
@@ -1854,24 +1888,34 @@ def cmd_analyze(args):
             self_amb=None if args.no_self_ambiguity_mask else self_amb,
             mask_kwargs=mask_kwargs,
         )
+        t_i = frame_times[i] if frame_times else i * frame / fs
         if not tbd_scaled:
             tbd.scale_to(fr.caf)          # smoothness limits from the real search span
             tbd_scaled = True
-        verdict = tbd.update(fr.detection)
+        verdict = tbd.update(fr.detection, t=t_i)
+        if kf is None:
+            kf = dsp.RangeDopplerKalman(lo_hz, fs, doppler_res_hz=fr.caf.doppler_resolution_hz,
+                                        snr_threshold_db=args.snr_threshold)
+        kst = kf.update(t_i, fr.detection)
+        kf_confirmed += kst.confirmed
+        kcol = (f"{kst.status[0].upper()} {kst.range_m:5.0f} m {kst.doppler_hz:+6.1f} Hz"
+                if kst.status != "none" else "-")
         canc = f"{fr.cancellation.cancellation_db:7.2f}" if fr.cancellation else "      -"
         if fr.detection:
-            print(f"  {i:3d} {fr.coherence.value:6.3f} {canc} "
+            print(f"  {i:3d} {t_i:7.2f} {fr.coherence.value:6.3f} {canc} "
                   f"{fr.detection.delay_samples:7d} {fr.detection.doppler_hz:+9.0f} "
-                  f"{fr.detection.snr_db:6.1f}  {'HIT' if verdict.confirmed else '-'}")
+                  f"{fr.detection.snr_db:6.1f}  {'HIT' if verdict.confirmed else '-':<5}  {kcol}")
         else:
-            print(f"  {i:3d} {fr.coherence.value:6.3f} {canc} "
-                  f"{'-':>7} {'-':>9} {'-':>7}  -")
+            print(f"  {i:3d} {t_i:7.2f} {fr.coherence.value:6.3f} {canc} "
+                  f"{'-':>7} {'-':>9} {'-':>7}  {'-':<5}  {kcol}")
         maxhold.push(fr.caf)
-        history.push(i * frame / fs, fr.detection)
+        history.push(t_i, fr.detection)
         rows.append({
-            "frame": i, "coherence": fr.coherence.value,
+            "frame": i, "t_s": t_i, "coherence": fr.coherence.value,
             "cancellation_db": fr.cancellation.cancellation_db if fr.cancellation else None,
             "detection": dataclasses.asdict(fr.detection) if fr.detection else None,
+            "tbd_confirmed": verdict.confirmed,
+            "kalman": kst.to_dict(),
         })
         if i == 0:
             print(f"      mask: {fr.mask.summary()}")
@@ -1890,6 +1934,8 @@ def cmd_analyze(args):
         print("  requires persistence AND smooth movement across frames.")
     print("=" * 70)
 
+    print(f"  Kalman: confirmed track in {kf_confirmed}/{n_frames} frames "
+          "(an estimate through the frame peaks -- not a detection by itself)")
     print()
     print(f"  {maxhold.summary()}")
     print(f"  {history.summary()}")

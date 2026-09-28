@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""
+test_live.py -- drive the Live Radar tab end to end against sim_board, with a
+simulated car, no radio attached.
+
+    python3 test_live.py
+
+What it proves, in the order a field day uses it:
+  1. Short range mode applies the ECA-B batch cap (the old 8 batches turned a
+     closing car's Doppler into a receding one).
+  2. Streaming with a moving target: the frame peak lands on the car, and
+     the Kalman track confirms at the true bistatic range and Doppler SIGN.
+  3. Field recording: raw I/Q frames, frames.jsonl, event marks, and a
+     contiguous burst capture with the marks made during it in its sidecar.
+  4. The recording is readable by pcr_dsp.load_capture (so by `analyze`),
+     and REPLAYS through the same tab, reproducing the track.
+
+Drives the UI from the Tk main thread via after(), like test_calibration.py.
+"""
+
+import json
+import os
+import sys
+import tempfile
+import time
+
+import numpy as np
+
+import bring_up as bu
+import pcr_dsp as dsp
+import sim_board
+
+RADIO = sim_board.install()
+RADIO.surv_noise = 0.3
+
+import radar_gui as gui   # noqa: E402 -- must follow install(); it reads bu at import
+
+TARGET_RANGE_M = 750.0
+TARGET_RDOT = -9.0        # closing at 32 km/h of bistatic range rate -> +55 Hz
+RUN_S = 14.0
+
+failures = []
+
+
+def check(name, cond, detail=""):
+    print(f"  {'ok  ' if cond else 'FAIL'} {name}" + (f"  ({detail})" if detail else ""))
+    if not cond:
+        failures.append(name)
+
+
+def read_jsonl(path):
+    with open(path) as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def run_live(app, tab, script, timeout):
+    """Run the tab until it stops, firing `script` actions at their times."""
+    t0 = time.time()
+    fired = set()
+    state = {"done": False}
+
+    def tick():
+        el = time.time() - t0
+        for i, (at, action) in enumerate(script):
+            if i not in fired and el >= at:
+                fired.add(i)
+                action()
+        running = tab.worker is not None and tab.worker.is_alive()
+        if el > 2 and not running and tab.session is None:
+            state["done"] = True
+            app.quit()
+            return
+        if el > timeout:
+            print("TIMEOUT")
+            app.quit()
+            return
+        app.after(100, tick)
+
+    app.after(100, tick)
+    app.mainloop()
+    return state["done"]
+
+
+def main():
+    outdir = tempfile.mkdtemp(prefix="pcr-livetest-")
+    app = gui.App()
+    app.withdraw()
+    app.cfg.outdir = outdir
+    app.cfg.lo = 1828.0e6          # the simulator's carrier
+    tab = app.live_tab
+    print(f"outdir {outdir}")
+
+    # --- 1. short range mode ------------------------------------------------
+    print("\nShort range mode")
+    tab.short_range_var.set(True)
+    tab._on_short_range_toggle()
+    g = tab.param_vars
+    check("toggle rewrites the search window",
+          g["max_doppler_hz"].get() == "400" and g["max_delay_samples"].get() == "32")
+    check("toggle caps ECA-B batches for a 500 k frame at 1", g["batches"].get() == "1",
+          f"batches = {g['batches'].get()}")
+    check("toggle shows the geometry note (was an AttributeError)",
+          "clutter notch" in tab.short_range_note.cget("text"))
+    g["batches"].set("8")
+    p = tab._read_params()
+    check("Start re-applies the cap if the field was edited back up",
+          p["batches"] == 1 and g["batches"].get() == "1")
+
+    # --- 2+3. live with a car, marks and a burst -----------------------------
+    print(f"\nStreaming {RUN_S:.0f} s with a simulated car "
+          f"({TARGET_RANGE_M:.0f} m, {TARGET_RDOT:+.0f} m/s of range rate)")
+    tab.label_var.set("simcar")
+    RADIO.add_target(TARGET_RANGE_M, TARGET_RDOT, amp=0.03)
+    tab.burst_var.set("1")
+    script = [
+        (0.0, tab.on_start),
+        (3.0, lambda: tab.on_mark("TARGET IN")),
+        (5.0, tab.on_burst),
+        (5.3, lambda: (tab.note_var.set("during burst"), tab.on_mark())),
+        (RUN_S, tab.on_stop),
+    ]
+    ok = run_live(app, tab, script, timeout=RUN_S + 60)
+    check("live session ran and stopped cleanly", ok)
+
+    sessions = [d for d in os.listdir(outdir) if d.startswith("live_")]
+    check("one live session directory, named with the label",
+          len(sessions) == 1 and sessions[0].endswith("_simcar"), str(sessions))
+    sdir = os.path.join(outdir, sessions[0])
+    frames = read_jsonl(os.path.join(sdir, "frames.jsonl"))
+    events = read_jsonl(os.path.join(sdir, "events.jsonl"))
+    print(f"  {len(frames)} frames processed; median {np.median([f['proc_ms'] for f in frames]):.0f} ms "
+          "processing per frame")
+    check("frames processed", len(frames) >= 8, f"{len(frames)}")
+
+    truth_r, truth_fd = RADIO.target_truth(RADIO.target["t0"] + 0.0)
+    late = [f for f in frames if f["t_rel"] > 4.0 and f["det"]]
+    on_target = [f for f in late if f["det"]["doppler_hz"] > 0
+                 and abs(f["det"]["doppler_hz"] - truth_fd) < 20]
+    check("frame peak sits on the car's Doppler with the correct SIGN",
+          len(on_target) >= 0.8 * len(late), f"{len(on_target)}/{len(late)} frames")
+
+    kf_last = frames[-1]["kf"]
+    r_true_end = TARGET_RANGE_M + TARGET_RDOT * (frames[-1]["t_unix"] - RADIO.target["t0"])
+    check("Kalman track confirmed", kf_last["status"] in ("confirmed", "coasting"),
+          kf_last["status"])
+    check("Kalman range within one delay bin of truth",
+          kf_last["range_m"] is not None and abs(kf_last["range_m"] - r_true_end) < 30,
+          f"{kf_last['range_m']:.0f} m vs {r_true_end:.0f} m true")
+    check("Kalman range rate matches truth (closing)",
+          abs(kf_last["range_rate_m_s"] - TARGET_RDOT) < 1.0,
+          f"{kf_last['range_rate_m_s']:+.2f} m/s vs {TARGET_RDOT:+.2f}")
+    tbd_hits = sum(f["tbd"]["confirmed"] for f in late)
+    check("track-before-detect lights TARGET on the car", tbd_hits >= 0.5 * len(late),
+          f"{tbd_hits}/{len(late)} frames; last: {frames[-1]['tbd']['reason']}")
+
+    texts = [e["text"] for e in events]
+    check("event marks logged", "TARGET IN" in texts and "during burst" in texts, str(texts))
+    check("burst start/end logged", sum(e["kind"] == "burst" for e in events) == 2)
+
+    # the raw I/Q recording reads back through the standard loader
+    meta = json.load(open(os.path.join(sdir, "capture_meta.json")))
+    rec_frames = meta["frames"]
+    check("raw I/Q recorded for every live frame", len(rec_frames) == len(frames),
+          f"{len(rec_frames)} recorded / {len(frames)} processed")
+    check("sidecar marks the recording non-contiguous with its frame length",
+          meta["contiguous"] is False and meta["frame_len"] == 500_000)
+    k = len(rec_frames) // 2
+    ch0, ch1, _ = dsp.load_capture(sdir, max_samples=meta["frame_len"],
+                                   offset=rec_frames[k]["offset"])
+    check("load_capture reads a recorded frame back", len(ch0) == meta["frame_len"]
+          and float(np.abs(ch0).mean()) > 1.0)
+
+    bursts = [d for d in os.listdir(outdir) if d.startswith("burst_")]
+    check("burst capture directory written", len(bursts) == 1, str(bursts))
+    if bursts:
+        bdir = os.path.join(outdir, bursts[0])
+        bmeta = json.load(open(os.path.join(bdir, "capture_meta.json")))
+        check("burst is 1 s contiguous", bmeta["total_samples"] == 10_000_000,
+              f"{bmeta['total_samples']:,} samples")
+        check("mark made during the burst is in its sidecar, capture-relative",
+              any(e["text"] == "during burst" and 0 <= e["t_rel"] <= 1.5
+                  for e in bmeta.get("events", [])), str(bmeta.get("events")))
+        check("burst sidecar links back to the live session",
+              bmeta.get("live_session") == sessions[0])
+
+    # --- 4. replay the live recording through the same tab -------------------
+    print("\nReplaying the recording")
+    RADIO.target = None               # proves replay reads disk, not the radio
+    tab.param_vars["frame_len"].set("123")          # replay must override this
+    ok = run_live(app, tab, [(0.0, lambda: tab.on_replay(sdir))], timeout=RUN_S + 60)
+    check("replay ran to the end and stopped", ok)
+    check("replay restored the recorded frame length",
+          tab.param_vars["frame_len"].get() == "500000")
+    rdirs = os.listdir(os.path.join(outdir, "replays"))
+    rframes = read_jsonl(os.path.join(outdir, "replays", rdirs[0], "frames.jsonl"))
+    check("replay processed every recorded frame", len(rframes) == len(rec_frames),
+          f"{len(rframes)} / {len(rec_frames)}")
+    same = sum(1 for a, b in zip(frames, rframes)
+               if a["det"] and b["det"] and a["det"]["delay"] == b["det"]["delay"]
+               and abs(a["det"]["doppler_hz"] - b["det"]["doppler_hz"]) < 1e-6)
+    check("replay reproduces the live peaks exactly", same == len(frames),
+          f"{same}/{len(frames)}")
+    check("replay reproduces the Kalman track",
+          rframes[-1]["kf"]["status"] == frames[-1]["kf"]["status"]
+          and abs(rframes[-1]["kf"]["range_m"] - frames[-1]["kf"]["range_m"]) < 1e-6)
+    check("replay did not write raw I/Q again",
+          not os.path.exists(os.path.join(outdir, "replays", rdirs[0], "capture_meta.json")))
+
+    app.destroy()
+    sim_board.uninstall()
+    print()
+    if failures:
+        print(f"{len(failures)} FAILURE(S): " + "; ".join(failures))
+        return 1
+    print("test_live: all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

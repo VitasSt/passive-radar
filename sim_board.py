@@ -23,6 +23,10 @@ WHAT IT MODELS (matching the 2026-09-19 rig):
   * a reference antenna that can be "unplugged"
   * inter-channel coherence that drops when the surveillance antenna is
     turned away from the illuminator, as it does in reality
+  * optionally, one moving target (add_target): an echo of the reference at
+    the target's bistatic delay and Doppler, whose range follows WALL-CLOCK
+    time -- as a real car's does -- so the live display's tracker sees the
+    same range-vs-Doppler consistency it will in the field
 
 Usage:
     import sim_board
@@ -33,6 +37,8 @@ Usage:
 
 Run directly for a self-check:  python3 sim_board.py
 """
+
+import time
 
 import numpy as np
 
@@ -67,10 +73,28 @@ class SimRadio:
         self.ref_connected = True
         self.coherent = True      # False once the surveillance antenna is turned away
         self.surv_extra_noise = 0.85   # how decorrelated it gets when turned away
+        self.surv_noise = 0.0          # independent receiver noise on surveillance
+        self.target = None             # set by add_target()
 
         self._cache_key = None
         self._cache = None
         self._pos = 0
+        self._abs = 0                  # absolute sample counter: continuous Doppler phase
+
+    def add_target(self, range_m=750.0, range_rate_m_s=-9.0, amp=0.03, t0=None):
+        """A target at `range_m` of excess bistatic path, changing at
+        `range_rate_m_s` (negative = approaching) from wall-clock time t0."""
+        self.target = dict(range_m=float(range_m), range_rate_m_s=float(range_rate_m_s),
+                           amp=float(amp), t0=time.time() if t0 is None else float(t0))
+        return self.target
+
+    def target_truth(self, t=None):
+        """(range_m, doppler_hz) of the simulated target at wall time t."""
+        tg = self.target
+        t = time.time() if t is None else t
+        r = tg["range_m"] + tg["range_rate_m_s"] * (t - tg["t0"])
+        lam = 299_792_458.0 / float(self._rx_lo)
+        return r, -tg["range_rate_m_s"] / lam
 
     # -- properties with readback, as the driver presents them ----------
     @property
@@ -127,18 +151,30 @@ class SimRadio:
             reps = int(np.ceil(n / BASE_N))
             base, indep = np.tile(base, reps), np.tile(indep, reps)
             sl = slice(0, n)
+            idx = np.arange(n) % BASE_N
         else:
             # Sequential, wrapping: consecutive rx() calls return a continuous
             # stream, so a phase-coherence fit across buffers is meaningful.
             if self._pos + n > BASE_N:
                 self._pos = 0
             sl = slice(self._pos, self._pos + n)
+            idx = np.arange(self._pos, self._pos + n)
             self._pos += n
+        n0 = self._abs
+        self._abs += n
 
         ref = base[sl]
         surv = ref if self.coherent else (
             np.sqrt(max(0.0, 1 - self.surv_extra_noise ** 2)) * ref
             + self.surv_extra_noise * indep[sl])
+        if self.surv_noise:
+            surv = surv + self.surv_noise * np.roll(indep[sl], 7919)
+        if self.target is not None:
+            r_m, fd = self.target_truth()
+            d = int(round(r_m / (299_792_458.0 / self._sample_rate)))
+            if d >= 0:
+                ph = np.exp(2j * np.pi * fd * (n0 + np.arange(n)) / self._sample_rate)
+                surv = surv + self.target["amp"] * base[(idx - d) % BASE_N] * ph
         if not self.ref_connected:
             ref = indep[sl] * 1e-3            # antenna off: just receiver noise
 

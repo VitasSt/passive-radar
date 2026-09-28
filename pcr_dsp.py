@@ -1058,6 +1058,27 @@ SHORT_RANGE_MASK_KWARGS = {
     "zero_doppler_hz": 45.0,
 }
 
+
+def eca_b_max_batches(frame_len, fs, min_doppler_hz, cycles=2.0):
+    """Most ECA-B batches that leave a target at `min_doppler_hz` intact.
+
+    ECA-B fits its clutter model separately per batch, so anything whose
+    phase barely turns within one batch looks like clutter to it. A batch of
+    length T_b therefore does two things to an echo at f_d when f_d*T_b is
+    small: it CANCELS part of it, and the batch-boundary discontinuities leave
+    an IMAGE at f_d - k/T_b. Found 2026-09-28 on the simulated car: with the
+    Live tab's old defaults (500 k samples, 8 batches -> 6.25 ms, 160 Hz batch
+    rate) a +55 Hz echo lost 9 dB and its -101 Hz image took the frame peak --
+    a closing car displayed as a receding one. Aircraft Doppler is far above
+    the batch rate, which is why it never showed before.
+
+    Requiring `cycles` full Doppler cycles per batch at the slowest target
+    Doppler keeps both effects negligible. It costs little: on the 2026-09-19
+    capture 8 batches bought only 0.1-0.35 dB more cancellation than 1-2.
+    """
+    t_frame = float(frame_len) / float(fs)
+    return max(1, int(t_frame * float(min_doppler_hz) / float(cycles)))
+
 #: Search window for the same short-range target class. Searching the aircraft
 #: window for a car is not merely wasteful, it actively costs detections: every
 #: extra eligible bin is another chance for noise to out-peak the target at the
@@ -1375,7 +1396,8 @@ class TrackBeforeDetect:
 
     def __init__(self, n_frames=6, min_hits=4, snr_threshold_db=10.0,
                  max_delay_step=24, max_doppler_step=500.0,
-                 min_delay_span=2.0, min_doppler_span=40.0):
+                 min_delay_span=2.0, min_doppler_span=40.0,
+                 kinematic_drift_bins=4.0, long_frames=60):
         self.n_frames = int(n_frames)
         self.min_hits = int(min_hits)
         self.snr_threshold_db = float(snr_threshold_db)
@@ -1383,7 +1405,27 @@ class TrackBeforeDetect:
         self.max_doppler_step = float(max_doppler_step)
         self.min_delay_span = float(min_delay_span)
         self.min_doppler_span = float(min_doppler_span)
+        self.kinematic_drift_bins = float(kinematic_drift_bins)
+        self.min_moving_doppler_hz = 20.0
+        self.lo_hz = None
+        self.fs = None
         self.history = deque(maxlen=self.n_frames)
+        self.long = deque(maxlen=int(long_frames))
+
+    def set_kinematics(self, lo_hz, fs):
+        """Enable the kinematic-consistency test (needs frame times in update).
+
+        The motion test below was written for aircraft, which cross delay bins
+        every frame. A car does not: at 30 m per bin, 32 km/h moves ~36 m in
+        six live frames, so a real car's peak sits in one bin at a steady
+        Doppler and used to be rejected as "stationary" -- the simulated car
+        of 2026-09-28 never lit TARGET once. What separates a slow target from
+        fixed structure is physics: bistatic Doppler IS the range rate, so a
+        peak held in one range bin for long enough that its own Doppler
+        implies several bins of motion cannot be a real reflector.
+        """
+        self.lo_hz, self.fs = float(lo_hz), float(fs)
+        return self
 
     def scale_to(self, caf_res, doppler_fraction=0.15, delay_fraction=0.10):
         """Set the smoothness limits from the actual search geometry.
@@ -1405,14 +1447,36 @@ class TrackBeforeDetect:
         self.max_doppler_step = max(doppler_fraction * span_hz,
                                     4.0 * caf_res.doppler_resolution_hz)
         self.max_delay_step = max(delay_fraction * span_delay, 4.0)
+        self.min_moving_doppler_hz = 2.0 * caf_res.doppler_resolution_hz
         return self
 
     def reset(self):
         self.history.clear()
+        self.long.clear()
 
-    def update(self, detection):
-        """Feed one frame's peak (or None if there wasn't one) and re-evaluate."""
+    def _held_for_s(self, t, last, f_ref):
+        """How long the peak has sat within one bin of `last`, looking back
+        over the long history. Misses do not break the run; a hit elsewhere
+        does."""
+        t_first = t
+        for tt, d in reversed(self.long):
+            if tt is None or d is None or d.snr_db < self.snr_threshold_db:
+                continue
+            if (abs(d.delay_samples - last.delay_samples) > 1
+                    or abs(d.doppler_hz - f_ref) > self.min_doppler_span):
+                break
+            t_first = tt
+        return t - t_first
+
+    def update(self, detection, t=None):
+        """Feed one frame's peak (or None if there wasn't one) and re-evaluate.
+
+        `t` (seconds, any consistent clock) enables the kinematic test once
+        set_kinematics() has been called; without it the behaviour is the
+        original persistence + smoothness + motion test.
+        """
         self.history.append(detection)
+        self.long.append((t, detection))
         hits = [d for d in self.history if d is not None and d.snr_db >= self.snr_threshold_db]
         n_frames = len(self.history)
 
@@ -1434,6 +1498,23 @@ class TrackBeforeDetect:
                                 len(hits), n_frames, delay_span, doppler_span)
 
         if delay_span < self.min_delay_span and doppler_span < self.min_doppler_span:
+            f_ref = float(np.mean(dopps))
+            steady = (abs(f_ref) >= self.min_moving_doppler_hz
+                      and bool(np.all(np.sign(dopps) == np.sign(f_ref))))
+            if self.lo_hz is not None and t is not None and steady:
+                held = self._held_for_s(t, hits[-1], f_ref)
+                drift = (abs(float(range_rate_for_doppler_m_s(f_ref, self.lo_hz))) * held
+                         / delay_bin_m(self.fs))
+                kmh = f_ref * C_M_S / self.lo_hz * 3.6
+                if drift < self.kinematic_drift_bins:
+                    return TrackVerdict(True, f"steady {f_ref:+.0f} Hz ({kmh:+.0f} km/h closing) "
+                                              f"for {held:.1f} s -- a target too slow to cross "
+                                              f"range bins yet ({drift:.1f} bins implied)",
+                                        len(hits), n_frames, delay_span, doppler_span)
+                return TrackVerdict(False, f"held one range bin for {held:.1f} s at {f_ref:+.0f} Hz, "
+                                           f"which implies {drift:.1f} bins of motion -- "
+                                           "kinematically impossible, fixed structure",
+                                    len(hits), n_frames, delay_span, doppler_span)
             return TrackVerdict(False, f"peak is stationary ({delay_span:.0f} samples, "
                                        f"{doppler_span:.0f} Hz of movement) -- illuminator "
                                        "structure or static clutter, not a target",
@@ -1442,6 +1523,211 @@ class TrackBeforeDetect:
         return TrackVerdict(True, f"{len(hits)}/{n_frames} frames, moving smoothly "
                                   f"({delay_span:.0f} samples, {doppler_span:.0f} Hz)",
                             len(hits), n_frames, delay_span, doppler_span)
+
+
+# =============================================================================
+# Kalman tracker in bistatic range / range-rate
+# =============================================================================
+#
+# Why a Kalman filter suits THIS rig specifically: range is coarse (30 m delay
+# bins at 10 MSPS -- a car moves one bin every ~3.6 s at 30 km/h) but Doppler is
+# fine (~10 Hz per bin at 100 ms CIT, ~0.6 m/s of range rate). Bistatic Doppler
+# is an exact measurement of the bistatic RANGE RATE, with no geometry
+# assumption at all:
+#
+#     dR/dt = -lambda * f_d        (R = excess bistatic path, lambda = c / LO)
+#
+# so a constant-velocity filter on [R, dR/dt] integrates the fine Doppler into
+# the coarse range, and the range estimate ends up far better than one bin.
+# Sign: a positive Doppler is an approaching target, i.e. excess path SHRINKING.
+#
+# What it is NOT: a detector. TrackBeforeDetect still owns the "TARGET" call.
+# Gating keeps unrelated noise peaks out of a track, and a track is only
+# `confirmed` after `confirm_hits` gated measurements, but a filter fed
+# nothing but noise will still happily draw a tentative track through it.
+# =============================================================================
+
+def range_rate_for_doppler_m_s(f_d_hz, lo_hz):
+    """Bistatic range rate implied by a bistatic Doppler shift, m/s. Exact."""
+    return -np.asarray(f_d_hz, dtype=float) * C_M_S / float(lo_hz)
+
+
+def doppler_for_range_rate_hz(rdot_m_s, lo_hz):
+    """Inverse of range_rate_for_doppler_m_s."""
+    return -np.asarray(rdot_m_s, dtype=float) * float(lo_hz) / C_M_S
+
+
+#: 99 % point of chi-square with 2 degrees of freedom: the measurement gate.
+KALMAN_GATE_CHI2_2DOF = 9.21
+
+
+@dataclasses.dataclass
+class KalmanState:
+    t: float                   # frame time, seconds (any consistent clock)
+    status: str                # "none" | "tentative" | "confirmed" | "coasting"
+    range_m: float = float("nan")
+    range_rate_m_s: float = float("nan")
+    doppler_hz: float = float("nan")
+    sigma_range_m: float = float("nan")
+    sigma_doppler_hz: float = float("nan")
+    hits: int = 0
+    misses: int = 0
+    associated: bool = False   # this frame's measurement went into the filter
+    gated_out: bool = False    # a measurement existed above threshold but failed the gate
+    nis: float = float("nan")  # normalised innovation squared of the associated measurement
+    track_id: int = 0
+
+    @property
+    def confirmed(self):
+        return self.status in ("confirmed", "coasting")
+
+    def to_dict(self):
+        d = dataclasses.asdict(self)
+        return {k: (None if isinstance(v, float) and not np.isfinite(v) else v)
+                for k, v in d.items()}
+
+    def describe(self):
+        if self.status == "none":
+            return "no track"
+        return (f"track #{self.track_id} {self.status}: R {self.range_m:.0f} "
+                f"+/- {self.sigma_range_m:.0f} m, {self.doppler_hz:+.1f} Hz "
+                f"(dR/dt {self.range_rate_m_s * 3.6:+.1f} km/h), "
+                f"{self.hits} hits / {self.misses} misses")
+
+
+class RangeDopplerKalman:
+    """Single-target constant-velocity Kalman filter on [R, dR/dt].
+
+    Measurements are one frame's peak `Detection`: z = [range_m, doppler_hz],
+    H = [[1, 0], [0, -1/lambda]]. Feed every frame, with None or a
+    below-threshold peak counting as a miss -- the frame times drive the
+    prediction, so dropping frames (a slow GUI) must not drop updates.
+
+    Track life: the first above-threshold peak starts a TENTATIVE track. A
+    tentative track that the next peak does not fall inside the gate of is
+    simply replaced -- noise peaks scattered across the search window restart
+    tentative tracks forever and never string `confirm_hits` gated hits
+    together. After `confirm_hits` it is CONFIRMED; misses then make it
+    COASTING (prediction only, sigma growing), and `max_misses` consecutive
+    misses end it.
+    """
+
+    def __init__(self, lo_hz, fs=10e6, *, doppler_res_hz=10.0, snr_threshold_db=10.0,
+                 sigma_accel_m_s2=4.0, sigma_range_m=None, sigma_doppler_hz=None,
+                 gate_chi2=KALMAN_GATE_CHI2_2DOF, confirm_hits=3, max_misses=5):
+        self.lo_hz = float(lo_hz)
+        self.lam = C_M_S / self.lo_hz
+        self.fs = float(fs)
+        self.snr_threshold_db = float(snr_threshold_db)
+        self.sigma_accel = float(sigma_accel_m_s2)
+        # A peak picked from a 30 m bin is uniformly spread over it (30/sqrt(12)
+        # = 8.7 m); half a bin also absorbs the peak landing one bin off.
+        self.sigma_range = float(sigma_range_m if sigma_range_m is not None
+                                 else 0.5 * delay_bin_m(self.fs))
+        self.sigma_doppler = float(sigma_doppler_hz if sigma_doppler_hz is not None
+                                   else max(0.5 * float(doppler_res_hz), 1.0))
+        self.gate_chi2 = float(gate_chi2)
+        self.confirm_hits = int(confirm_hits)
+        self.max_misses = int(max_misses)
+        self.H = np.array([[1.0, 0.0], [0.0, -1.0 / self.lam]])
+        self.R = np.diag([self.sigma_range ** 2, self.sigma_doppler ** 2])
+        self._next_id = 1
+        self.reset()
+
+    def reset(self):
+        self.x = None
+        self.P = None
+        self.t = None
+        self.hits = 0
+        self.misses = 0
+        self.track_id = 0
+
+    # --- filter primitives ----------------------------------------------
+    def _start(self, t, det):
+        rdot = float(range_rate_for_doppler_m_s(det.doppler_hz, self.lo_hz))
+        self.x = np.array([det.range_m, rdot])
+        self.P = np.diag([self.sigma_range ** 2, (self.lam * self.sigma_doppler) ** 2])
+        self.t = float(t)
+        self.hits, self.misses = 1, 0
+        self.track_id = self._next_id
+        self._next_id += 1
+
+    def _predict(self, t):
+        dt = max(float(t) - self.t, 0.0)
+        F = np.array([[1.0, dt], [0.0, 1.0]])
+        q = self.sigma_accel ** 2
+        Q = q * np.array([[dt ** 4 / 4, dt ** 3 / 2], [dt ** 3 / 2, dt ** 2]])
+        return F @ self.x, F @ self.P @ F.T + Q
+
+    def _innovation(self, x, P, det):
+        z = np.array([det.range_m, det.doppler_hz])
+        y = z - self.H @ x
+        S = self.H @ P @ self.H.T + self.R
+        return y, S, float(y @ np.linalg.solve(S, y))
+
+    def _state(self, t, status, associated=False, gated_out=False, nis=float("nan")):
+        if self.x is None:
+            return KalmanState(t=float(t), status="none", gated_out=gated_out)
+        sig_r = float(np.sqrt(self.P[0, 0]))
+        sig_f = float(np.sqrt(self.P[1, 1]) / self.lam)
+        return KalmanState(
+            t=float(t), status=status, range_m=float(self.x[0]),
+            range_rate_m_s=float(self.x[1]),
+            doppler_hz=float(doppler_for_range_rate_hz(self.x[1], self.lo_hz)),
+            sigma_range_m=sig_r, sigma_doppler_hz=sig_f, hits=self.hits,
+            misses=self.misses, associated=associated, gated_out=gated_out,
+            nis=nis, track_id=self.track_id)
+
+    def predicted(self, t):
+        """(range_m, doppler_hz) the current track expects at time t, or None."""
+        if self.x is None:
+            return None
+        x, _ = self._predict(t)
+        return float(x[0]), float(doppler_for_range_rate_hz(x[1], self.lo_hz))
+
+    # --- the one call per frame ------------------------------------------
+    def update(self, t, detection):
+        """Advance to frame time `t` with this frame's peak (or None)."""
+        det = detection
+        usable = det is not None and det.snr_db >= self.snr_threshold_db
+
+        if self.x is None:
+            if usable:
+                self._start(t, det)
+                return self._state(t, "tentative", associated=True)
+            return self._state(t, "none")
+
+        x_pred, P_pred = self._predict(t)
+        gated_out = False
+        if usable:
+            y, S, nis = self._innovation(x_pred, P_pred, det)
+            if nis <= self.gate_chi2:
+                K = P_pred @ self.H.T @ np.linalg.inv(S)
+                self.x = x_pred + K @ y
+                self.P = (np.eye(2) - K @ self.H) @ P_pred
+                self.P = 0.5 * (self.P + self.P.T)
+                self.t = float(t)
+                self.hits += 1
+                self.misses = 0
+                status = "confirmed" if self.hits >= self.confirm_hits else "tentative"
+                return self._state(t, status, associated=True, nis=nis)
+            gated_out = True
+            if self.hits < self.confirm_hits:
+                # An unconfirmed track that the very next peak disagrees with was
+                # most likely noise; the new peak is as good a start as any.
+                self._start(t, det)
+                return self._state(t, "tentative", associated=True, gated_out=True)
+
+        # Miss (nothing usable, or a confirmed track rejecting an outlier). A
+        # tentative track may skip one frame -- a real peak near threshold
+        # flickers -- a confirmed one coasts for up to max_misses.
+        self.x, self.P, self.t = x_pred, P_pred, float(t)
+        self.misses += 1
+        confirmed = self.hits >= self.confirm_hits
+        if self.misses > (self.max_misses if confirmed else 1):
+            self.reset()
+            return self._state(t, "none", gated_out=gated_out)
+        return self._state(t, "coasting" if confirmed else "tentative", gated_out=gated_out)
 
 
 # =============================================================================
@@ -2054,6 +2340,37 @@ def run_self_tests(verbose=True):
         v = tbd.update(Detection(100, 250.0, 25.0, 3000.0, 20.0))
     _check("track-before-detect REJECTS a stationary peak", not v.confirmed, v.reason)
 
+    # Kinematic consistency (needs frame times): a car too slow to cross 30 m
+    # bins within the window is a target; a peak that HOLDS a bin long after
+    # its own Doppler says it should have left is not.
+    lo_t, bin_t = 1827.959e6, delay_bin_m(10e6)
+    tbd_k = TrackBeforeDetect(n_frames=6, min_hits=4, snr_threshold_db=10.0)
+    tbd_k.set_kinematics(lo_t, 10e6)
+    for k in range(6):                      # 32 km/h car, one bin, 0.7 s frames
+        v = tbd_k.update(Detection(25, 55.0, 25.0, 25 * bin_t, 4.5), t=0.7 * k)
+    _check("TBD CONFIRMS a steady car that has not crossed a range bin yet", v.confirmed,
+           v.reason)
+    for k in range(6, 30):                  # ...but the same peak held for 20 s
+        v = tbd_k.update(Detection(25, 55.0, 25.0, 25 * bin_t, 4.5), t=0.7 * k)
+    _check("TBD REJECTS a peak held in one bin far longer than its Doppler allows",
+           not v.confirmed, v.reason)
+    tbd_k.reset()
+    for k in range(6):                      # the parked 250 Hz peak, now with times
+        v = tbd_k.update(Detection(100, 250.0, 25.0, 3000.0, 20.0), t=0.7 * k)
+    _check("TBD with times still REJECTS a parked fast-Doppler peak", not v.confirmed,
+           v.reason)
+    tbd_k.reset()
+    rng_t = np.random.default_rng(5)
+    conf = []
+    for k in range(60):                     # a real car crossing bins for 42 s
+        t = 0.7 * k
+        d = int(round((750.0 - 9.0 * t) / bin_t))
+        v = tbd_k.update(Detection(d, 55.0 + rng_t.normal(0, 3), 25.0, d * bin_t, 4.5), t=t)
+        if k >= 6:
+            conf.append(v.confirmed)
+    _check("TBD keeps a real car crossing bins confirmed", np.mean(conf) >= 0.9,
+           f"{np.mean(conf):.0%} of frames")
+
     tbd.reset()
     for k in range(6):                      # a peak walking smoothly in delay+Doppler
         v = tbd.update(Detection(100 + 3 * k, 250.0 + 30 * k, 25.0, 3000.0, 20.0))
@@ -2116,6 +2433,89 @@ def run_self_tests(verbose=True):
     _check("static test recovers a step riding on a drift", v.detected,
            f"adjacent {v.rise_db:+.2f} dB at {v.significance:.1f}x, "
            f"whole-capture would read {v.global_rise_db:+.2f} dB at {v.global_significance:.1f}x")
+
+    # --- Kalman tracker in bistatic range / range-rate -----------------------
+    lo_k = 1827.959e6
+    lam_k = C_M_S / lo_k
+    _check("Doppler -> range rate: +100 Hz is excess path SHRINKING",
+           abs(float(range_rate_for_doppler_m_s(100.0, lo_k)) + 100.0 * lam_k) < 1e-9
+           and float(range_rate_for_doppler_m_s(100.0, lo_k)) < 0,
+           f"{float(range_rate_for_doppler_m_s(100.0, lo_k)):+.2f} m/s")
+    _check("range rate <-> Doppler round-trips",
+           abs(float(doppler_for_range_rate_hz(range_rate_for_doppler_m_s(-73.0, lo_k), lo_k))
+               + 73.0) < 1e-9)
+
+    # A car closing at 15 m/s of bistatic range rate, seen through 30 m range
+    # bins and 2 Hz of Doppler jitter, frames every 0.3 s.
+    rng_k = np.random.default_rng(3)
+    bin_k = delay_bin_m(10e6)
+    kf = RangeDopplerKalman(lo_k, 10e6, doppler_res_hz=10.0, snr_threshold_db=10.0)
+    r0, rdot = 900.0, -15.0
+    raw_err, kf_err, states = [], [], []
+    for k in range(60):
+        t = 0.3 * k
+        r_true = r0 + rdot * t
+        d_bin = int(round(r_true / bin_k))
+        det = Detection(d_bin, float(doppler_for_range_rate_hz(rdot, lo_k))
+                        + rng_k.normal(0, 2.0), 20.0, d_bin * bin_k, 0.0)
+        s = kf.update(t, det)
+        states.append(s)
+        if k >= 15:
+            raw_err.append(det.range_m - r_true)
+            kf_err.append(s.range_m - r_true)
+    raw_rms = float(np.sqrt(np.mean(np.square(raw_err))))
+    kf_rms = float(np.sqrt(np.mean(np.square(kf_err))))
+    _check("Kalman confirms a steady target within confirm_hits frames",
+           states[kf.confirm_hits - 1].status == "confirmed" and states[-1].confirmed,
+           states[-1].describe())
+    _check("Kalman range beats the 30 m bin quantisation by integrating Doppler",
+           kf_rms < 0.5 * raw_rms, f"{kf_rms:.1f} m RMS vs {raw_rms:.1f} m raw")
+    _check("Kalman range rate matches truth",
+           abs(states[-1].range_rate_m_s - rdot) < 0.3,
+           f"{states[-1].range_rate_m_s:+.2f} m/s vs {rdot:+.2f}")
+
+    # One wild peak mid-track (a sync-structure bin winning a frame) must be
+    # gated out, not dragged into the estimate.
+    tid = states[-1].track_id
+    t_next = 0.3 * 60
+    wild = Detection(3, -380.0, 25.0, 3 * bin_k, 0.0)
+    s = kf.update(t_next, wild)
+    _check("Kalman gates out an unrelated peak on a confirmed track",
+           s.gated_out and not s.associated and s.status == "coasting"
+           and s.track_id == tid, f"{s.status}, NIS gate {kf.gate_chi2}")
+
+    # Coasting ends after max_misses consecutive empty frames.
+    for j in range(kf.max_misses + 1):
+        s = kf.update(t_next + 0.3 * (j + 1), None)
+    _check("Kalman drops a track after max_misses empty frames", s.status == "none",
+           f"after {kf.max_misses + 2} consecutive misses")
+
+    # Noise alone -- the frame peak landing anywhere in a short-range window --
+    # must restart tentative tracks, never string together a confirmed one.
+    kf_n = RangeDopplerKalman(lo_k, 10e6, doppler_res_hz=10.0, snr_threshold_db=10.0)
+    confirmed_frames = 0
+    for k in range(300):
+        d = int(rng_k.integers(1, 32))
+        det = Detection(d, float(rng_k.uniform(-400, 400)), 12.0, d * bin_k, 0.0)
+        confirmed_frames += kf_n.update(0.3 * k, det).confirmed
+    _check("Kalman never confirms a track on scattered noise peaks",
+           confirmed_frames == 0, f"{confirmed_frames}/300 frames confirmed")
+
+    # --- ECA-B batch length vs slow short-range targets ----------------------
+    ref_b, surv_b, fs_b = _synth_pcr(n=500_000, delay=7, doppler=55.0, echo_amp=0.02)
+    sr_kw = dict(max_delay_samples=32, max_doppler_hz=400.0,
+                 mask_kwargs=dict(SHORT_RANGE_MASK_KWARGS))
+    nb_ok = eca_b_max_batches(500_000, fs_b, SHORT_RANGE_MASK_KWARGS["zero_doppler_hz"])
+    bad = process_frame(ref_b, surv_b, fs_b, 1827.959e6, n_batches=8, **sr_kw).detection
+    good = process_frame(ref_b, surv_b, fs_b, 1827.959e6, n_batches=nb_ok, **sr_kw).detection
+    _check("8 ECA-B batches on a 50 ms frame put a slow echo's IMAGE on top (wrong sign)",
+           bad is not None and bad.doppler_hz < 0, bad.describe() if bad else "no peak")
+    _check("eca_b_max_batches keeps the slow echo at its true Doppler",
+           nb_ok <= 2 and good is not None and abs(good.doppler_hz - 55.0) < 15
+           and good.delay_samples == 7,
+           f"{nb_ok} batch(es): " + (good.describe() if good else "no peak"))
+    _check("eca_b_max_batches: 1 M samples at 45 Hz -> 2 batches",
+           eca_b_max_batches(1_000_000, 10e6, 45.0) == 2)
 
     # --- end-to-end chain -----------------------------------------------------
     ref_e, surv_e, fs_e = _synth_pcr(n=80000, delay=61, doppler=450.0, echo_amp=0.01)
