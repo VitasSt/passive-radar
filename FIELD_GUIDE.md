@@ -24,6 +24,9 @@ Range-Doppler     x = bistatic range (m), y = Doppler (Hz), right axis =
                   closing rate (km/h). Positive = getting closer.
                   grey = ignored bins, white ring = strongest peak,
                   cyan = Kalman track (an estimate, not a detection).
+                  Colours = dB above each range bin's own background
+                  ("Per-range floor", threshold 14.5 dB), so the busy
+                  0-600 m clutter band no longer wins every frame.
 Track (Kalman)    range / Doppler / SNR + coherence over time; your marks
                   are the green vertical lines.
 Waterfall         is the LTE signal there, on both channels?

@@ -78,7 +78,7 @@ def _jsonable(x):
     return x
 
 
-def top_peaks(frame, n=5):
+def top_peaks(frame, n=5, floor="range"):
     """The n strongest ELIGIBLE CAF bins of a processed frame, strongest first.
 
     The single frame peak is all the live display acts on, but it is one
@@ -87,22 +87,22 @@ def top_peaks(frame, n=5):
     recorded the I/Q.
     """
     caf_res, mask = frame.caf, frame.mask.mask
-    if not mask.any():
+    snr = dsp.snr_map_db(caf_res, mask, floor)     # same floor as the detector
+    scored = np.isfinite(snr)
+    if not scored.any():
         return []
-    db = 20 * np.log10(caf_res.magnitude + 1e-12)
-    floor = float(np.median(db[mask]))
-    flat = np.where(mask, db, -np.inf).ravel()
-    k = min(n, int(mask.sum()))
+    flat = snr.ravel()
+    k = min(n, int(scored.sum()))
     idx = np.argpartition(flat, -k)[-k:]
     idx = idx[np.argsort(flat[idx])[::-1]]
     bin_m = dsp.delay_bin_m(caf_res.fs)
     out = []
     for flat_i in idx:
-        i, j = np.unravel_index(int(flat_i), db.shape)
+        i, j = np.unravel_index(int(flat_i), snr.shape)
         d = int(caf_res.delay_samples[j])
         out.append({"delay": d, "range_m": d * bin_m,
                     "doppler_hz": float(caf_res.doppler_hz[i]),
-                    "snr_db": float(db[i, j] - floor)})
+                    "snr_db": float(snr[i, j])})
     return out
 
 

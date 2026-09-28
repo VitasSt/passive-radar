@@ -953,21 +953,66 @@ class Detection:
                 f"SNR {self.snr_db:.1f} dB")
 
 
-def peak_detection(caf_res, mask_report, lo_hz):
-    """Strongest eligible bin plus its SNR above the eligible-bin median floor."""
-    mag = caf_res.magnitude
-    mask = mask_report.mask
+#: How the noise floor under each CAF cell is estimated.
+#:
+#: "range" (default since 2026-09-28): each delay bin is judged against the
+#: median of its own eligible Doppler column -- a CFAR along Doppler. Found on
+#: the 2026-09-28 empty-sky data: the surveillance channel's local clutter
+#: fills delay bins 0-20 (0-600 m) ~10 dB above the rest, and although ECA-B
+#: removes its zero-Doppler part, ~40 % of its energy is spread noise-like over
+#: 45-400 Hz. Against ONE median for the whole map that band won the peak
+#: search every frame (70/70 empty frames had a peak >= 12 dB). Per range:
+#: an injected car at 780 m went from 1 % to 93 % found, at 300 m (inside the
+#: band) from 1 % to 40 %, at <= 5 % false frames.
+#: "global": the original single eligible-bin median, kept for comparison.
+FLOOR_MODES = ("range", "global")
+
+#: Per-frame SNR threshold that goes with the per-range floor. Empty-sky peak
+#: SNR is ~11 dB there (vs ~18 dB against the global floor); 13.9 dB gave 5 %
+#: false frames on the tuning session and 8.6 % / 0 % on two held-out ones,
+#: so 14.5 dB leaves some margin. The global floor's old threshold was 10-12.
+CFAR_SNR_THRESHOLD_DB = 14.5
+
+#: A delay column needs this many eligible cells for its median to be a
+#: floor; columns with fewer (masked self-ambiguity columns, the direct-path
+#: bin) are not scored at all rather than scored against a guess.
+CFAR_MIN_CELLS = 8
+
+
+def snr_map_db(caf_res, mask, floor="range", min_cells=CFAR_MIN_CELLS):
+    """SNR of every CAF cell in dB above its noise floor; -inf where not scored.
+
+    The single place the floor is computed: peak detection, the live display,
+    and the per-frame log all call this, so they cannot disagree about what a
+    cell's SNR is.
+    """
+    if floor not in FLOOR_MODES:
+        raise ValueError(f"floor must be one of {FLOOR_MODES}, not {floor!r}")
+    db = 20 * np.log10(caf_res.magnitude + 1e-12)
+    mask = np.asarray(mask, dtype=bool)
     if not mask.any():
+        return np.full(db.shape, -np.inf)
+    if floor == "global":
+        col_floor = np.full(db.shape[1], float(np.median(db[mask])))
+    else:
+        counts = mask.sum(axis=0)
+        col_floor = np.full(db.shape[1], np.inf)
+        for j in np.nonzero(counts >= min_cells)[0]:
+            col_floor[j] = np.median(db[mask[:, j], j])
+    return np.where(mask, db - col_floor[None, :], -np.inf)
+
+
+def peak_detection(caf_res, mask_report, lo_hz, floor="range"):
+    """Strongest eligible cell by SNR above its floor (see FLOOR_MODES)."""
+    snr = snr_map_db(caf_res, mask_report.mask, floor)
+    if not np.isfinite(snr).any():
         return None
-    db = 20 * np.log10(mag + 1e-12)
-    eligible = np.where(mask, db, -np.inf)
-    i, j = np.unravel_index(int(np.argmax(eligible)), db.shape)
-    floor = float(np.median(db[mask]))
+    i, j = np.unravel_index(int(np.argmax(snr)), snr.shape)
     vel = caf_res.velocity_m_s(lo_hz) if lo_hz else np.zeros_like(caf_res.doppler_hz)
     return Detection(
         delay_samples=int(caf_res.delay_samples[j]),
         doppler_hz=float(caf_res.doppler_hz[i]),
-        snr_db=float(db[i, j] - floor),
+        snr_db=float(snr[i, j]),
         range_m=float(caf_res.delay_samples[j] * C_M_S / caf_res.fs),
         velocity_m_s=float(vel[i]),
     )
@@ -1918,7 +1963,7 @@ class FrameResult:
 
 def process_frame(ref, surv, fs, lo_hz, *, cancel="eca-b", n_taps=64, n_batches=8,
                   clean_iters=32, max_delay_samples=300, max_doppler_hz=4000.0,
-                  self_amb=None, mask_kwargs=None):
+                  self_amb=None, mask_kwargs=None, floor="range"):
     """One frame, start to finish: coherence -> cancellation -> CAF -> mask -> peak.
 
     `cancel` is "eca-b", "clean", or None. Cancellation runs on the
@@ -1941,7 +1986,7 @@ def process_frame(ref, surv, fs, lo_hz, *, cancel="eca-b", n_taps=64, n_batches=
 
     caf_res = caf(ref, surv_clean, fs, max_delay_samples, max_doppler_hz)
     mask = build_detection_mask(caf_res, self_amb=self_amb, **(mask_kwargs or {}))
-    det = peak_detection(caf_res, mask, lo_hz)
+    det = peak_detection(caf_res, mask, lo_hz, floor=floor)
     return FrameResult(coh, canc, caf_res, mask, det)
 
 
@@ -2500,6 +2545,40 @@ def run_self_tests(verbose=True):
         confirmed_frames += kf_n.update(0.3 * k, det).confirmed
     _check("Kalman never confirms a track on scattered noise peaks",
            confirmed_frames == 0, f"{confirmed_frames}/300 frames confirmed")
+
+    # --- per-range (CFAR) floor vs the single global floor ---------------------
+    # The 2026-09-28 finding in miniature: delay bins 0-10 carry a clutter
+    # residual 10 dB above the rest (Doppler-spread, so no notch removes it),
+    # and a real target sits at delay 20, 15 dB above ITS local background.
+    rng_c = np.random.default_rng(11)
+    nd, nf = 32, 40
+    mag = np.abs(rng_c.standard_normal((nf, nd)) + 1j * rng_c.standard_normal((nf, nd)))
+    mag[:, :11] *= 10 ** (10 / 20)
+    mag[17, 20] = np.median(mag[:, 20]) * 10 ** (15 / 20)
+    hot = CafResult(mag, np.linspace(-400, 400, nf), np.arange(nd), 10e6, 0.05)
+    all_ok = MaskReport(np.ones((nf, nd), dtype=bool), {})
+    d_glob = peak_detection(hot, all_ok, 1827.959e6, floor="global")
+    d_rng = peak_detection(hot, all_ok, 1827.959e6, floor="range")
+    _check("global floor: a hot clutter band out-peaks the real target",
+           d_glob.delay_samples <= 10, d_glob.describe())
+    _check("per-range floor: the target wins, at its local SNR",
+           d_rng.delay_samples == 20 and 12 < d_rng.snr_db < 18, d_rng.describe())
+    thin = np.ones((nf, nd), dtype=bool); thin[:, 5] = False; thin[:5, 5] = True
+    mag_t = mag.copy(); mag_t[2, 5] = mag.max() * 100          # huge, but only 5 eligible cells
+    d_thin = peak_detection(CafResult(mag_t, hot.doppler_hz, hot.delay_samples, 10e6, 0.05),
+                            MaskReport(thin, {}), 1827.959e6, floor="range")
+    _check("per-range floor: a column with too few eligible cells is not scored",
+           d_thin.delay_samples != 5, f"peak went to delay {d_thin.delay_samples}")
+    ref_g, surv_g, fs_g = _synth_pcr(n=80000, delay=61, doppler=450.0, echo_amp=0.01)
+    fr_g = process_frame(ref_g, surv_g, fs_g, 1827.959e6, max_delay_samples=128,
+                         max_doppler_hz=2000.0, floor="global")
+    dbg = 20 * np.log10(fr_g.caf.magnitude + 1e-12)
+    ig, jg = np.unravel_index(int(np.argmax(np.where(fr_g.mask.mask, dbg, -np.inf))), dbg.shape)
+    legacy_snr = dbg[ig, jg] - np.median(dbg[fr_g.mask.mask])
+    _check("floor='global' reproduces the original detector exactly",
+           fr_g.detection.delay_samples == int(fr_g.caf.delay_samples[jg])
+           and abs(fr_g.detection.snr_db - legacy_snr) < 1e-9,
+           f"{fr_g.detection.snr_db:.2f} dB")
 
     # --- ECA-B batch length vs slow short-range targets ----------------------
     ref_b, surv_b, fs_b = _synth_pcr(n=500_000, delay=7, doppler=55.0, echo_amp=0.02)

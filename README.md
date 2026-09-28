@@ -118,6 +118,12 @@ version of this section.
   Dots are frame peaks (black above threshold), the line is the Kalman
   estimate (solid = confirmed, dotted = tentative) with a ±2σ band. Your
   marks are vertical lines.
+- **Peak SNR is measured against each range bin's own background** (a
+  per-range CFAR floor, default since 2026-09-28; threshold 14.5 dB). Before
+  that, one floor for the whole map let the 0-600 m local-clutter band win
+  every frame -- on empty sky 100 % of frames had a "peak". The Range-Doppler
+  panel's *Per-range floor (CFAR)* box switches back for comparison, and
+  `analyze --floor global` does the same offline.
 - **TARGET box** = track-before-detect (TBD), the only detector. **The Kalman
   track is an estimate, not a detection.** On the real 2026-09-19 capture it
   briefly "confirms" through illuminator structure at delay 16, and TBD

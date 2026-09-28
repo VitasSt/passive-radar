@@ -61,6 +61,7 @@ from tkinter import ttk, scrolledtext, messagebox, filedialog
 # Figure + FigureCanvasTkAgg classes directly, bypassing pyplot's global
 # figure/backend machinery entirely. That's also just the recommended way
 # to embed matplotlib in a GUI app.
+import matplotlib
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
@@ -383,6 +384,12 @@ LIVE RADAR -> Range-Doppler
   stays in one bin long after its own Doppler says it should have left is
   rejected as fixed structure. The reason line under the indicator says
   why it is or is not flagging.
+
+  PEAK SNR is measured against each range bin's own Doppler background
+  (per-range CFAR floor, threshold 14.5 dB). This site's local clutter fills
+  0-600 m about 10 dB above the rest; against one floor for the whole map it
+  won the peak search in every empty-sky frame. Untick "Per-range floor" on
+  the right to compare against the old behaviour.
 
   The cyan KALMAN track (and the Track tab) is an ESTIMATE through the
   frame peaks, not a detector. It integrates the fine Doppler into the
@@ -1792,8 +1799,9 @@ class LiveControl:
     thread never touches the radio or the tracker directly.
     """
 
-    def __init__(self, snr_threshold_db=12.0, record_iq=True):
+    def __init__(self, snr_threshold_db=dsp.CFAR_SNR_THRESHOLD_DB, record_iq=True):
         self.snr_threshold_db = float(snr_threshold_db)
+        self.floor = "range"       # pcr_dsp.FLOOR_MODES: per-range CFAR, or "global"
         self.record_iq = bool(record_iq)
         self.burst = None          # (seconds, label) -- consumed by the worker
         self.reset_track = False
@@ -1809,6 +1817,7 @@ class LiveFrame:
     kf: object                 # dsp.KalmanState
     trail: list                # recent (range_m, doppler_hz) Kalman estimates
     lo_hz: float
+    floor: str = "range"
 
 
 class LiveStreamWorker(threading.Thread):
@@ -2089,6 +2098,7 @@ class LiveStreamWorker(threading.Thread):
                 frame = dsp.process_frame(
                     ref, surv, fs, lo_hz,
                     cancel=p["cancel"], n_taps=p["taps"], n_batches=p["batches"],
+                    floor=ctl.floor,
                     max_delay_samples=p["max_delay_samples"],
                     max_doppler_hz=p["max_doppler_hz"],
                     self_amb=self.self_amb,
@@ -2128,8 +2138,9 @@ class LiveStreamWorker(threading.Thread):
                     "det": ({"delay": det.delay_samples, "range_m": det.range_m,
                              "doppler_hz": det.doppler_hz, "snr_db": det.snr_db}
                             if det else None),
-                    "top": live_session.top_peaks(frame),
+                    "top": live_session.top_peaks(frame, floor=ctl.floor),
                     "snr_threshold_db": ctl.snr_threshold_db,
+                    "floor": ctl.floor,
                     "tbd": {"confirmed": verdict.confirmed, "reason": verdict.reason},
                     "kf": kst.to_dict(),
                     "iq_file": iq_file,
@@ -2138,7 +2149,7 @@ class LiveStreamWorker(threading.Thread):
                 self.session.log_frame(rec)
                 self.q["track"].put(rec)
                 self._put_latest(self.q["caf"], LiveFrame(
-                    index, t_rel, frame, verdict, kst, list(trail), lo_hz))
+                    index, t_rel, frame, verdict, kst, list(trail), lo_hz, ctl.floor))
 
                 index += 1
                 frame_count += 1
@@ -2254,6 +2265,13 @@ class RangeDopplerPanel(ttk.Frame):
         ttk.Entry(side, textvariable=self.span_var, width=8).pack(anchor="w", pady=(0, 6))
         self.show_mask_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(side, text="Shade masked bins", variable=self.show_mask_var).pack(anchor="w")
+        # Per-range floor (CFAR): each range bin judged against its own Doppler
+        # background, so the 0-600 m clutter band stops winning every frame.
+        # Unticking goes back to one floor for the whole map, and moves the
+        # threshold to that mode's old value -- displayed == applied.
+        self.cfar_var = tk.BooleanVar(value=(control.floor == "range"))
+        ttk.Checkbutton(side, text="Per-range floor (CFAR)", variable=self.cfar_var,
+                        command=self._on_floor_toggle).pack(anchor="w")
 
         # TARGET is driven by track-before-detect, not by a single frame, and
         # not by the Kalman filter either (which is an estimator, not a
@@ -2277,6 +2295,14 @@ class RangeDopplerPanel(ttk.Frame):
                  "stays buried.",
             foreground="#b00020", justify="left",
         ).pack(anchor="w", pady=(10, 0))
+
+    GLOBAL_FLOOR_THRESHOLD_DB = 12.0
+
+    def _on_floor_toggle(self):
+        rng = bool(self.cfar_var.get())
+        self.control.floor = "range" if rng else "global"
+        self.threshold_var.set(f"{dsp.CFAR_SNR_THRESHOLD_DB if rng else self.GLOBAL_FLOOR_THRESHOLD_DB:g}")
+        self._read_threshold()
 
     def _read_threshold(self):
         try:
@@ -2309,8 +2335,16 @@ class RangeDopplerPanel(ttk.Frame):
         self._read_threshold()
         frame = lf.frame
         caf_res, mask_report, det, kst = frame.caf, frame.mask, frame.detection, lf.kf
-        caf_db = 20 * np.log10(caf_res.magnitude + 1e-12)
         eligible = mask_report.mask
+        if lf.floor == "range":
+            # Show what the detector scores: dB above each range bin's own floor.
+            caf_db = dsp.snr_map_db(caf_res, eligible, "range")
+            eligible = eligible & np.isfinite(caf_db)
+            caf_db = np.where(np.isfinite(caf_db), caf_db, np.nan)
+            cbar_label = "dB above per-range floor (what is scored)"
+        else:
+            caf_db = 20 * np.log10(caf_res.magnitude + 1e-12)
+            cbar_label = "dB (scaled to eligible bins)"
         dop = caf_res.doppler_hz
         rng_m = caf_res.range_m()
         scale, unit = (1e3, "km") if rng_m[-1] > 3000 else (1.0, "m")
@@ -2329,19 +2363,21 @@ class RangeDopplerPanel(ttk.Frame):
             span = 30.0
         # Colour scale from ELIGIBLE bins only, so the direct-signal patch and
         # the illuminator's own structure cannot flatten everything else.
-        vmax = float(caf_db[eligible].max()) if eligible.any() else float(caf_db.max())
+        vmax = float(np.nanmax(caf_db[eligible])) if eligible.any() else float(np.nanmax(caf_db))
         if self.im is None:
-            self.im = self.ax.imshow(caf_db, aspect="auto", origin="lower", cmap="inferno",
+            cmap = matplotlib.colormaps["inferno"].copy()
+            cmap.set_bad("black")
+            self.im = self.ax.imshow(caf_db, aspect="auto", origin="lower", cmap=cmap,
                                      extent=extent, vmin=vmax - span, vmax=vmax,
                                      interpolation="nearest")
-            self.fig.colorbar(self.im, ax=self.ax, pad=0.12,
-                              label="dB (scaled to eligible bins)")
+            self.cbar = self.fig.colorbar(self.im, ax=self.ax, pad=0.12, label=cbar_label)
             rgba = np.zeros(caf_db.shape + (4,))
             self.mask_im = self.ax.imshow(rgba, aspect="auto", origin="lower", extent=extent,
                                           interpolation="nearest")
         else:
             self.im.set_data(caf_db)
             self.im.set_clim(vmax - span, vmax)
+            self.cbar.set_label(cbar_label)
         rgba = np.zeros(caf_db.shape + (4,))
         if self.show_mask_var.get():
             rgba[~eligible] = (0.55, 0.55, 0.6, 0.55)

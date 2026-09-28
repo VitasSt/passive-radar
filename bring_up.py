@@ -1831,6 +1831,8 @@ def cmd_analyze(args):
         args.max_doppler = (dsp.SHORT_RANGE_SEARCH["max_doppler_hz"]
                             if args.short_range else 2000.0)
 
+    if args.snr_threshold is None:
+        args.snr_threshold = dsp.CFAR_SNR_THRESHOLD_DB if args.floor == "range" else 10.0
     frame = int(args.frame_samples)
     explicit = getattr(args, "explicitly_set", set())
     # A Live-tab recording is contiguous FRAMES with GAPS between them. A CAF
@@ -1910,6 +1912,7 @@ def cmd_analyze(args):
         max_delay_samples=args.max_delay, max_doppler_hz=args.max_doppler,
         self_amb=None if args.no_self_ambiguity_mask else self_amb,
         mask_kwargs=dict(dsp.SHORT_RANGE_MASK_KWARGS) if args.short_range else None,
+        floor=args.floor,
     )
     _pm, _pd = _probe.mask.mask, _probe.caf.delay_samples
     print(f"  {'delay':>7} {'level':>9}   {'masked':<8} verdict")
@@ -1979,7 +1982,8 @@ def cmd_analyze(args):
             print("    it. Cancellation tracks inter-channel coherence (report section 3),")
             print("    so this is the reference-antenna problem, measured at the geometry")
             print("    that makes it worst. Fix the antenna before spending a field day.")
-    print(f"\nPer-frame chain (cancellation: {args.cancel}):")
+    print(f"\nPer-frame chain (cancellation: {args.cancel}; SNR floor: {args.floor}, "
+          f"threshold {args.snr_threshold:g} dB):")
     print(f"  {'#':>3} {'t (s)':>7} {'coh':>6} {'cancel':>8} {'delay':>7} {'doppler':>9} "
           f"{'snr':>7}  track  kalman")
     rows = []
@@ -1994,6 +1998,7 @@ def cmd_analyze(args):
             max_delay_samples=args.max_delay, max_doppler_hz=args.max_doppler,
             self_amb=None if args.no_self_ambiguity_mask else self_amb,
             mask_kwargs=mask_kwargs,
+            floor=args.floor,
         )
         t_i = frame_times[i] if frame_times else i * frame / fs
         if not tbd_scaled:
@@ -2074,7 +2079,8 @@ def cmd_analyze(args):
             "params": {"frame_samples": frame, "frames": n_frames, "cancel": args.cancel,
                        "taps": args.taps, "batches": args.batches,
                        "max_delay": args.max_delay, "max_doppler": args.max_doppler,
-                       "self_ambiguity_mask": not args.no_self_ambiguity_mask},
+                       "self_ambiguity_mask": not args.no_self_ambiguity_mask,
+                       "floor": args.floor, "snr_threshold_db": args.snr_threshold},
             "self_ambiguity_floor_db": floor,
             "self_ambiguity_hot_bins": {int(d): float(prof[d]) for d in sorted(hot)},
             "frames": rows,
@@ -2286,7 +2292,10 @@ def build_parser():
                      help="delay bins to search (default: 300, or 32 with --short-range)")
     an.add_argument("--max-doppler", type=float, default=None,
                      help="Doppler half-span, Hz (default: 2000, or 400 with --short-range)")
-    an.add_argument("--snr-threshold", type=float, default=10.0,
+    an.add_argument("--floor", choices=list(dsp.FLOOR_MODES), default="range",
+                     help="noise floor for peak SNR: 'range' = per delay bin (CFAR, default "
+                          "since 2026-09-28), 'global' = one median for the whole map (old)")
+    an.add_argument("--snr-threshold", type=float, default=None,
                      help="per-frame SNR a peak must exceed to count toward a track")
     stt = sub.add_parser("static",
                          help="Stationary-target test: per-segment surveillance/reference "
