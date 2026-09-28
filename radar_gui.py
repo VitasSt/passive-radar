@@ -3094,7 +3094,24 @@ class App(tk.Tk):
 
 
 def main():
+    import argparse
+    ap = argparse.ArgumentParser(description="LibreSDR passive radar GUI")
+    ap.add_argument("--live", action="store_true",
+                    help="open the Live Radar tab and start streaming immediately")
+    ap.add_argument("--max-delay", type=int, help="Live: max delay bins (30 m each)")
+    ap.add_argument("--max-doppler", type=float, help="Live: Doppler half-span, Hz")
+    ap.add_argument("--label", default="", help="Live: session label")
+    args = ap.parse_args()
     app = App()
+    if args.live:
+        tab = app.live_tab
+        app.notebook.select(tab)
+        if args.max_delay is not None:
+            tab.param_vars["max_delay_samples"].set(str(args.max_delay))
+        if args.max_doppler is not None:
+            tab.param_vars["max_doppler_hz"].set(str(int(args.max_doppler)))
+        tab.label_var.set(args.label)
+        app.after(800, tab.on_start)
     app.mainloop()
 
 
