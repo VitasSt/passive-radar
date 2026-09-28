@@ -222,6 +222,47 @@ def main():
     check("replay did not write raw I/Q again",
           not os.path.exists(os.path.join(outdir, "replays", rdirs[0], "capture_meta.json")))
 
+    # --- 4b. replay transport: pause, step, scrub, resume ----------------------
+    print("\nReplay transport controls")
+    tab.speed_var.set("max")
+    log = {}
+    def later(sec, fn):
+        app.after(int(sec * 1000), fn)
+    script = [
+        (0.0, lambda: tab.on_replay(sdir)),
+        (3.0, tab.on_play_pause),
+        (3.8, lambda: log.update(n_a=len(tab.hist), pos=tab.hist_pos)),
+        (4.8, lambda: log.update(n_b=len(tab.hist))),
+        (5.0, lambda: [tab.on_step(-1) for _ in range(3)]),
+        (5.2, lambda: log.update(back=tab.hist_pos, shown_back=tab._latest_lf.index)),
+        (5.4, lambda: tab.on_step(+5)),
+        (7.0, lambda: log.update(n_c=len(tab.hist), fwd=tab.hist_pos, shown_fwd=tab._latest_lf.index)),
+        (7.2, lambda: tab._on_scrub(1)),
+        (7.4, lambda: log.update(scrub=tab.hist_pos, shown_scrub=tab._latest_lf.index)),
+        (7.6, tab.on_play_pause),
+    ]
+    ok = run_live(app, tab, script, timeout=90)
+    check("transport replay ran to the end after pause/step/scrub", ok and log.get("n_a") is not None)
+    check("Pause holds the replay worker", log["n_a"] == log["n_b"], f"{log['n_a']} -> {log['n_b']} frames")
+    check("step back 3 shows exactly that frame",
+          log["back"] == log["pos"] - 3 and log["shown_back"] == log["back"],
+          f"{log['pos']} -> {log['back']}, shown #{log['shown_back']}")
+    need = log["back"] + 5 - (log["n_b"] - 1)
+    check("stepping past the processed frames processes exactly the missing ones",
+          log["fwd"] == log["back"] + 5 and log["shown_fwd"] == log["fwd"]
+          and log["n_c"] == log["n_b"] + max(0, need),
+          f"position {log['fwd']}, {log['n_b']} -> {log['n_c']} frames")
+    check("scrubbing jumps to the frame", log["scrub"] == 1 and log["shown_scrub"] == 1)
+    check("resumed replay reaches the end with every frame in history",
+          len(tab.hist) == len(rec_frames), f"{len(tab.hist)} / {len(rec_frames)}")
+    tdirs = sorted(os.listdir(os.path.join(outdir, "replays")))
+    tframes = read_jsonl(os.path.join(outdir, "replays", tdirs[-1], "frames.jsonl"))
+    same = sum(1 for a_, b_ in zip(frames, tframes)
+               if a_["det"] and b_["det"] and a_["det"]["delay"] == b_["det"]["delay"]
+               and abs(a_["det"]["doppler_hz"] - b_["det"]["doppler_hz"]) < 1e-6)
+    check("pausing and stepping do not change the processing (peaks identical)",
+          same == len(frames), f"{same}/{len(frames)}")
+
     # --- 5. disk guard -------------------------------------------------------
     print("\nDisk guard")
     saved = gui.LiveStreamWorker.MIN_FREE_BYTES

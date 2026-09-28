@@ -203,6 +203,14 @@ python3 bring_up.py analyze captures/burst_car_<stamp> --short-range
 python3 bring_up.py static  captures/burst_static-3m_<stamp> --event-start <s> --event-end <s>
 ```
 
+**Transport bar** (live and replay, above the plots): |◀ first, ◀ step back,
+Pause/Play, ▶ step forward, ▶| newest, a slider over the whole recording, and
+replay speed (0.25×–4×, max). Keys: ←/→ step, space pause. In a replay,
+pausing stops the worker, and stepping or scrubbing past what has been
+processed processes exactly that far. Live, Pause freezes only the display:
+the radio, recording and trackers keep running while you look back through
+the last ~1500 frames. The Track tab draws a red cursor at the inspected frame.
+
 Replay runs the recording through the same display and trackers at its
 recorded pace, and writes its own log under `captures/replays/`. That lets
 you compare a code change against the field result frame by frame.

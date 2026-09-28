@@ -46,6 +46,8 @@ It switches itself off below 5 GB free.
   Cmd+I  TARGET IN          Cmd+O  TARGET OUT
   Cmd+K  mark with the note text (or type a note and press Enter)
   Cmd+B  burst: N seconds of gap-free I/Q to captures/burst_<label>_<time>/
+  Space  pause / play      Left/Right  step one frame back / forward
+         (paused live: the radio and recording keep running; only the view stops)
 
 Live frames have gaps between them. A burst is gap-free for its first
 ~1.5-2.7 s (the laptop reads ~7.5 of the radio's 10 MSPS), hence 5 s bursts.

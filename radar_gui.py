@@ -1792,6 +1792,67 @@ class DiagnosticsTab(ttk.Frame):
 # with every session recorded to disk (live_session.py) for work at home.
 # =============================================================================
 
+class _Prefetcher:
+    """Runs a frame generator in its own thread, one frame ahead.
+
+    Radio frames used to be read, then processed, strictly in turn: ~120 ms
+    of flush + read sat idle before every ~160 ms of processing. Reading the
+    next frame while this one is processed overlaps the two (libiio reads
+    and numpy FFTs both release the GIL). Only this thread touches the radio
+    while it runs -- bursts are taken inside the generator for that reason.
+    Errors and the end of the generator are handed to the consumer in order.
+    """
+
+    def __init__(self, gen, stop_event):
+        self.q = queue.Queue(maxsize=1)
+        self.stop = stop_event
+        threading.Thread(target=self._run, args=(gen,), daemon=True).start()
+
+    def _put(self, msg):
+        while not self.stop.is_set():
+            try:
+                self.q.put(msg, timeout=0.2)
+                return True
+            except queue.Full:
+                pass
+        return False
+
+    def _run(self, gen):
+        try:
+            for item in gen:
+                if not self._put(("item", item)):
+                    return
+            self._put(("end", None))
+        except Exception as e:  # noqa: BLE001 -- re-raised in the consumer
+            self._put(("error", e))
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        while True:
+            try:
+                kind, value = self.q.get(timeout=0.2)
+            except queue.Empty:
+                if self.stop.is_set():
+                    raise StopIteration
+                continue
+            if kind == "item":
+                return value
+            if kind == "end":
+                raise StopIteration
+            raise value
+
+
+def _slim(frame):
+    """A FrameResult without the full-length cancelled signal (8 MB at 500 k
+    samples), so the scrub history can hold hundreds of frames."""
+    if frame.cancellation is None:
+        return frame
+    return dataclasses.replace(frame, cancellation=dataclasses.replace(
+        frame.cancellation, residual=None))
+
+
 class LiveControl:
     """Settings the GUI changes while the worker runs.
 
@@ -1805,6 +1866,12 @@ class LiveControl:
         self.record_iq = bool(record_iq)
         self.burst = None          # (seconds, label) -- consumed by the worker
         self.reset_track = False
+        # Replay transport (ignored for the radio): paused, frames to release
+        # while paused (frame-by-frame stepping), and playback speed (0 = as
+        # fast as processing allows).
+        self.paused = False
+        self.step = 0
+        self.replay_speed = 1.0
 
 
 @dataclasses.dataclass
@@ -1888,23 +1955,35 @@ class LiveStreamWorker(threading.Thread):
             return float("inf")
 
     # -- frame sources ------------------------------------------------------
-    def _radio_frames(self, sdr, fs):
+    def _radio_frames(self, sdr, applied, roles):
         n = self.params["frame_len"]
+        fs = applied["sample_rate_hz"]
         while True:
+            if self.control.burst is not None:     # runs in the prefetch thread
+                seconds, label = self.control.burst
+                self.control.burst = None
+                self._burst(sdr, applied, roles, seconds, label)
             bu.flush_rx(sdr, self.FLUSH_BUFFERS)
             t_start = time.time()
             ch0, ch1 = bu.capture_samples(sdr, n)
             yield ch0, ch1, t_start + 0.5 * n / fs
 
     def _replay_frames(self):
-        """Recorded frames, paced to their recorded times (never faster)."""
-        wall0, t_first = time.time(), None
+        """Recorded frames, paced to their recorded times x replay_speed,
+        honouring pause and single-frame steps from the transport controls."""
+        ctl = self.control
+        t_prev = wall_prev = None
         for ch0, ch1, t_rel in self.replay:
-            if t_first is None:
-                t_first = t_rel
-            wait = (t_rel - t_first) - (time.time() - wall0)
-            if wait > 0 and self.params.get("replay_realtime", True):
-                self.stop_event.wait(min(wait, 5.0))
+            while ctl.paused and ctl.step <= 0 and not self.stop_event.is_set():
+                self.stop_event.wait(0.05)
+                t_prev = None                      # don't "catch up" after a pause
+            if ctl.paused:
+                ctl.step -= 1                      # a step: no pacing
+            elif t_prev is not None and ctl.replay_speed > 0:
+                wait = (t_rel - t_prev) / ctl.replay_speed - (time.time() - wall_prev)
+                if wait > 0:
+                    self.stop_event.wait(min(wait, 5.0))
+            t_prev, wall_prev = t_rel, time.time()
             yield ch0, ch1, t_rel
 
     @staticmethod
@@ -1930,7 +2009,7 @@ class LiveStreamWorker(threading.Thread):
             return None, None
         self.session.mark("reconnected", kind="system")
         self._status("configured", applied)
-        return sdr, self._radio_frames(sdr, applied["sample_rate_hz"])
+        return sdr, _Prefetcher(self._radio_frames(sdr, applied, cfg.roles), self.stop_event)
 
     # -- burst: N seconds of CONTIGUOUS I/Q, processing paused ----------------
     def _burst(self, sdr, applied, roles, seconds, label):
@@ -2005,7 +2084,7 @@ class LiveStreamWorker(threading.Thread):
                 applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, cfg.lo,
                                           cfg.gain0, cfg.gain1, roles=cfg.roles)
                 roles = cfg.roles
-                frames = self._radio_frames(sdr, applied["sample_rate_hz"])
+                frames = None                  # started once the session exists
             base = (os.path.join(cfg.outdir, "replays") if self.replay is not None
                     else cfg.outdir)
             self.session = live_session.LiveSession(
@@ -2026,6 +2105,10 @@ class LiveStreamWorker(threading.Thread):
         lo_hz = applied["lo_hz"]
         self._status("configured", applied)
         self._status("session", self.session)
+        if frames is None:
+            frames = _Prefetcher(self._radio_frames(sdr, applied, roles), self.stop_event)
+        else:
+            self._status("replay_total", len(self.replay))
 
         tbd = dsp.TrackBeforeDetect(n_frames=6, min_hits=4,
                                     snr_threshold_db=ctl.snr_threshold_db)
@@ -2040,14 +2123,10 @@ class LiveStreamWorker(threading.Thread):
         try:
             while not self.stop_event.is_set():
                 try:
-                    if ctl.burst is not None:
-                        seconds, label = ctl.burst
-                        ctl.burst = None
-                        if sdr is not None:
-                            self._burst(sdr, applied, roles, seconds, label)
                     ch0, ch1, t_frame = next(frames)
                 except StopIteration:
-                    self._status("replay_end", None)
+                    if self.replay is not None and not self.stop_event.is_set():
+                        self._status("replay_end", None)
                     break
                 except Exception as e:  # noqa: BLE001
                     fails += 1
@@ -2148,8 +2227,8 @@ class LiveStreamWorker(threading.Thread):
                 }
                 self.session.log_frame(rec)
                 self.q["track"].put(rec)
-                self._put_latest(self.q["caf"], LiveFrame(
-                    index, t_rel, frame, verdict, kst, list(trail), lo_hz, ctl.floor))
+                self.q["hist"].put(LiveFrame(
+                    index, t_rel, _slim(frame), verdict, kst, list(trail), lo_hz, ctl.floor))
 
                 index += 1
                 frame_count += 1
@@ -2254,6 +2333,13 @@ class RangeDopplerPanel(ttk.Frame):
         self.canvas.get_tk_widget().pack(side="left", fill="both", expand=True)
         self.im = self.mask_im = self.sec = None
         self._geom = None
+        # Blitting: after one full draw, frames redraw only the plot area
+        # (image, mask veil, markers) -- axes, ticks and colour bar are
+        # re-rendered only when they change. A full draw was ~85 ms a frame.
+        self._blit_ready = False
+        self._drawn_clim = None
+        self._drawn_label = None
+        self.canvas.mpl_connect("draw_event", self._on_full_draw)
 
         side = ttk.Frame(body, padding=12, width=240)
         side.pack(side="left", fill="y")
@@ -2298,6 +2384,9 @@ class RangeDopplerPanel(ttk.Frame):
 
     GLOBAL_FLOOR_THRESHOLD_DB = 12.0
 
+    def _on_full_draw(self, _event):
+        self._blit_ready = True
+
     def _on_floor_toggle(self):
         rng = bool(self.cfar_var.get())
         self.control.floor = "range" if rng else "global"
@@ -2311,6 +2400,7 @@ class RangeDopplerPanel(ttk.Frame):
             pass
 
     def _setup_axes(self, caf_res, lo_hz, scale, unit):
+        self._blit_ready = False
         self.fig.clear()
         self.ax = self.fig.add_subplot(111)
         self.ax.set_xlabel(f"bistatic range -- excess path ({unit})")
@@ -2441,7 +2531,23 @@ class RangeDopplerPanel(ttk.Frame):
                       f"  {-kst.range_rate_m_s * 3.6:+.1f} km/h closing"]
         lines.append(f"eligible bins: {mask_report.eligible_fraction:.0%}")
         self.readout_var.set("\n".join(lines))
-        self.canvas.draw_idle()
+        self._render(cbar_label)
+
+    def _render(self, cbar_label):
+        """Blit the plot area when nothing outside it changed, else full draw."""
+        clim = self.im.get_clim()
+        stale = (not self._blit_ready or self._drawn_label != cbar_label
+                 or self._drawn_clim is None
+                 or max(abs(clim[0] - self._drawn_clim[0]), abs(clim[1] - self._drawn_clim[1])) > 3.0)
+        if stale:
+            self._drawn_clim, self._drawn_label = clim, cbar_label
+            self.canvas.draw_idle()
+            return
+        self.im.set_clim(*self._drawn_clim)    # keep image and colour bar in agreement
+        for artist in (self.im, self.mask_im, self.trail_ln, self.peak_pt, self.kf_pt,
+                       self.status_txt):
+            self.ax.draw_artist(artist)
+        self.canvas.blit(self.ax.bbox)
 
 
 class TrackPanel(ttk.Frame):
@@ -2484,6 +2590,12 @@ class TrackPanel(ttk.Frame):
         self.recs, self.events = [], []
         self._dirty = False
         self._last_draw = 0.0
+        self.cursor = None          # t_rel of the frame being inspected, or None (following)
+
+    def set_cursor(self, t):
+        if t != self.cursor:
+            self.cursor = t
+            self._dirty = True
 
     def on_reset(self):
         self.control.reset_track = True
@@ -2517,7 +2629,9 @@ class TrackPanel(ttk.Frame):
             window = 120.0
         recs = self.recs
         t_end = recs[-1]["t_rel"] if recs else 0.0
-        recs = [r for r in recs if r["t_rel"] >= t_end - window]
+        if self.cursor is not None:          # inspecting: centre the window on it
+            t_end = min(t_end, self.cursor + 0.25 * window)
+        recs = [r for r in recs if t_end - window <= r["t_rel"] <= t_end]
         for ax in (self.ax_r, self.ax_f, self.ax_s):
             ax.clear()
             ax.grid(alpha=0.25)
@@ -2574,6 +2688,9 @@ class TrackPanel(ttk.Frame):
             else:
                 self.readout_var.set("no track")
 
+        if self.cursor is not None:
+            for ax in (self.ax_r, self.ax_f, self.ax_s):
+                ax.axvline(self.cursor, color="#d62728", lw=1.5, ls="--")
         for ev in self.events:
             if ev.get("kind") == "system":
                 continue
@@ -2647,7 +2764,7 @@ class LiveRadarTab(ttk.Frame):
         self.stop_event = None
         self.session = None
         self.control = LiveControl()
-        self.queues = {"waterfall": queue.Queue(maxsize=1), "caf": queue.Queue(maxsize=1),
+        self.queues = {"waterfall": queue.Queue(maxsize=1), "hist": queue.Queue(),
                        "coh": queue.Queue(maxsize=1), "status": queue.Queue(),
                        "track": queue.Queue()}
 
@@ -2752,6 +2869,8 @@ class LiveRadarTab(ttk.Frame):
         ttk.Label(det_row, textvariable=self.det_line_var, font=("Menlo", 10)).pack(
             side="left", padx=8)
 
+        self._build_transport()
+
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True)
         self.waterfall_panel = WaterfallPanel(nb, app.cfg.roles)
@@ -2779,6 +2898,150 @@ class LiveRadarTab(ttk.Frame):
         self.short_range_var.set(True)
         self._on_short_range_toggle()
         self._saved_search = ("2000", "300", "8")
+
+    # -- transport: pause, step, scrub (live and replay) ------------------------
+    HIST_MAX = 1500          # frames kept for scrubbing (~40-70 kB each, slimmed)
+
+    def _build_transport(self):
+        """Video-style controls over the frames seen so far.
+
+        Every processed frame goes into self.hist (slimmed: no raw signal).
+        Following = showing the newest frame as it arrives. Pausing freezes
+        the display at a frame; in a REPLAY it also pauses the worker, and
+        stepping past the newest processed frame asks the worker for exactly
+        that many more. In LIVE mode the radio, recording and trackers keep
+        running while you look back -- only the display is frozen.
+        """
+        self.hist, self.hist_pos, self._pending = [], None, None
+        self.replay_total = None
+        self._scrub_guard = False
+        tr = ttk.Frame(self, padding=(8, 2))
+        tr.pack(fill="x")
+        for text, cmd in (("|\u25c0", self.on_first), ("\u25c0", lambda: self.on_step(-1))):
+            ttk.Button(tr, text=text, width=3, command=cmd).pack(side="left")
+        self.play_btn = ttk.Button(tr, text="Pause", width=6, command=self.on_play_pause)
+        self.play_btn.pack(side="left", padx=2)
+        for text, cmd in (("\u25b6", lambda: self.on_step(+1)), ("\u25b6|", self.on_newest)):
+            ttk.Button(tr, text=text, width=3, command=cmd).pack(side="left")
+        self.scrub = ttk.Scale(tr, from_=0, to=1, orient="horizontal", command=self._on_scrub)
+        self.scrub.pack(side="left", fill="x", expand=True, padx=8)
+        self.pos_var = tk.StringVar(value="no frames yet")
+        ttk.Label(tr, textvariable=self.pos_var, font=("Menlo", 10), width=26).pack(side="left")
+        ttk.Label(tr, text="Replay speed:").pack(side="left", padx=(8, 2))
+        self.speed_var = tk.StringVar(value="1x")
+        sp = ttk.Combobox(tr, textvariable=self.speed_var, width=5, state="readonly",
+                          values=["0.25x", "0.5x", "1x", "2x", "4x", "max"])
+        sp.pack(side="left")
+        sp.bind("<<ComboboxSelected>>", lambda _e: self._apply_speed())
+        top = self.winfo_toplevel()
+        top.bind("<Left>", lambda e: self._key(e, lambda: self.on_step(-1)), add="+")
+        top.bind("<Right>", lambda e: self._key(e, lambda: self.on_step(+1)), add="+")
+        top.bind("<space>", lambda e: self._key(e, self.on_play_pause), add="+")
+
+    def _key(self, event, action):
+        """Keyboard transport, except while typing in a field."""
+        if isinstance(self.focus_get(), (tk.Entry, ttk.Entry, ttk.Combobox, tk.Text)):
+            return None
+        if not self.hist:
+            return None
+        action()
+        return "break"
+
+    def _apply_speed(self):
+        v = self.speed_var.get()
+        self.control.replay_speed = 0.0 if v == "max" else float(v.rstrip("x"))
+
+    def _replaying(self):
+        return self.worker is not None and self.worker.replay is not None
+
+    def _worker_alive(self):
+        return self.worker is not None and self.worker.is_alive()
+
+    def _freeze(self):
+        """Stop following; in a replay, also stop the worker advancing."""
+        if self.hist_pos is None and self.hist:
+            self.hist_pos = len(self.hist) - 1
+        if self._replaying():
+            self.control.paused = True
+        self.play_btn.configure(text="Play")
+
+    def on_play_pause(self):
+        playing = self.hist_pos is None and not (self._replaying() and self.control.paused)
+        if playing:
+            self._freeze()
+        else:
+            self.hist_pos, self._pending = None, None
+            self.control.step = 0
+            self.control.paused = False
+            self.play_btn.configure(text="Pause")
+            if self.hist:
+                self._show(len(self.hist) - 1)
+
+    def on_step(self, delta):
+        if not self.hist:
+            return
+        self._freeze()
+        target = self.hist_pos + delta
+        if target >= len(self.hist):
+            if self._replaying() and self._worker_alive():
+                self.control.step += target - len(self.hist) + 1
+                self._pending = target               # shown when it arrives
+            target = len(self.hist) - 1
+        self.hist_pos = max(0, target)
+        self._show(self.hist_pos)
+
+    def on_first(self):
+        if self.hist:
+            self._freeze()
+            self.hist_pos = 0
+            self._show(0)
+
+    def on_newest(self):
+        """Jump to the newest frame and follow it (a paused replay stays paused)."""
+        if self.hist:
+            self.hist_pos = None
+            self.play_btn.configure(text="Play" if (self._replaying() and self.control.paused)
+                                    else "Pause")
+            self._show(len(self.hist) - 1)
+
+    def _on_scrub(self, value):
+        if self._scrub_guard or not self.hist:
+            return
+        i = int(round(float(value)))
+        self._freeze()
+        if i >= len(self.hist) and self._replaying() and self._worker_alive():
+            self.control.step += i - len(self.hist) + 1   # run forward to it
+            self._pending = i
+            i = len(self.hist) - 1
+        self.hist_pos = min(max(0, i), len(self.hist) - 1)
+        self._show(self.hist_pos)
+
+    def _show(self, i):
+        """Display history frame i everywhere it appears."""
+        lf = self.hist[i]
+        self._latest_lf = lf
+        self._update_detect_row(lf)
+        view = self.view_nb.index("current")
+        if view == 0:
+            self.rd_panel.push(lf)
+        self.track_panel.set_cursor(None if self.hist_pos is None else lf.t_rel)
+        if view == 1:
+            self.track_panel.redraw(force=True)
+        total = self.replay_total or len(self.hist)
+        self._scrub_guard = True
+        self.scrub.configure(to=max(1, total - 1))
+        self.scrub.set(i)
+        self._scrub_guard = False
+        tag = "live" if self.hist_pos is None else "paused"
+        self.pos_var.set(f"frame {i + 1}/{total}  t={lf.t_rel:7.2f} s  {tag}")
+
+    def _hist_append(self, lf):
+        self.hist.append(lf)
+        if len(self.hist) > self.HIST_MAX:
+            drop = 100
+            del self.hist[:drop]
+            if self.hist_pos is not None:
+                self.hist_pos = max(0, self.hist_pos - drop)
 
     # -- settings -----------------------------------------------------------
     def _on_short_range_toggle(self):
@@ -2879,6 +3142,11 @@ class LiveRadarTab(ttk.Frame):
         self.control.record_iq = bool(self.record_var.get())
         self.control.burst = None
         self.control.reset_track = False
+        self.control.paused, self.control.step = False, 0
+        self._apply_speed()
+        self.hist, self.hist_pos, self._pending = [], None, None
+        self.replay_total = None
+        self.play_btn.configure(text="Pause")
         self.stop_event = threading.Event()
         self.coherence_meter.reset()
         for q in self.queues.values():
@@ -2985,6 +3253,8 @@ class LiveRadarTab(ttk.Frame):
                     self.record_var.set(False)
                     self.session_var.set(f"RAW I/Q RECORDING STOPPED: only {payload / 1e9:.1f} GB "
                                          "free. Bursts and the per-frame log continue.")
+                elif kind == "replay_total":
+                    self.replay_total = int(payload)
                 elif kind == "replay_end":
                     self.session_var.set("Replay finished.")
                 elif kind == "error":
@@ -3013,17 +3283,27 @@ class LiveRadarTab(ttk.Frame):
                 self.track_panel.add(q["track"].get_nowait())
         except queue.Empty:
             pass
+        new = 0
         try:
-            lf = q["caf"].get_nowait()
-            self._latest_lf = lf
-            self._update_detect_row(lf)
-            if view == 0:
-                self.rd_panel.push(lf)
+            while True:
+                self._hist_append(q["hist"].get_nowait())
+                new += 1
         except queue.Empty:
             pass
-        if view == 1:
+        if new:
+            if self.hist_pos is None:                       # following: newest only
+                self._show(len(self.hist) - 1)
+            elif self._pending is not None and self._pending < len(self.hist):
+                self.hist_pos, self._pending = self._pending, None
+                self._show(self.hist_pos)
+            else:                                           # paused: just extend the bar
+                self._scrub_guard = True
+                self.scrub.configure(to=max(1, (self.replay_total or len(self.hist)) - 1))
+                self._scrub_guard = False
+        if view == 1 and self.hist_pos is None:
             self.track_panel.redraw()
-        self.after(150, self.poll)
+        # 60 ms: frames now arrive several times a second; 150 ms capped it
+        self.after(60, self.poll)
 
     def _draw_visible(self, force=False):
         """Bring the newly selected view up to date (hidden ones skip drawing:
@@ -3048,6 +3328,13 @@ class LiveRadarTab(ttk.Frame):
 
     def _finish(self, session_dir=None):
         was_replay = self.worker is not None and self.worker.replay is not None
+        try:                                    # frames still queued at stop
+            while True:
+                self._hist_append(self.queues["hist"].get_nowait())
+        except queue.Empty:
+            pass
+        if self.hist:
+            self._show(len(self.hist) - 1 if self.hist_pos is None else self.hist_pos)
         self.track_panel.redraw(force=True)
         self.start_btn.configure(state="normal")
         self.replay_btn.configure(state="normal")
