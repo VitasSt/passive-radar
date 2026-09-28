@@ -8,6 +8,10 @@ START
 2. Double-click `field_day.command`. It runs the preflight check (`doctor`),
    then opens this GUI with the right Python and keeps the Mac awake.
    Board not answering? The Terminal window prints the network fix.
+   FIRST TIME WITH THE 2026-09-29 SOFTWARE (long frames are untested on
+   the board): in Terminal, `python3 bring_up.py livecheck` (~1 minute).
+   It shows which Integration presets read gap-free on this laptop. Use
+   only those.
 3. Calibration tab -> "Start guided calibration". Do what each prompt says,
    then click DONE. Take your time on aiming the reference antenna.
    Let it re-tune the gains: the new antennas are far hotter than the old.

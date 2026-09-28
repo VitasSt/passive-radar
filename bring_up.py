@@ -2227,6 +2227,63 @@ def cmd_static(args):
     print(f"Saved: {out}")
 
 
+def cmd_livecheck(args):
+    """Bench check of the live long-frame path -- run first with the board.
+
+    Written 2026-09-29 without a board: the 200 ms default integration relies
+    on a deeper libiio queue that is emptied by recreating the RX buffer
+    before each frame. None of that has run on hardware. For each preset this
+    does exactly what the Live Radar worker does and reports what it costs
+    and whether frames could have gaps, so the field day starts from facts.
+    """
+    print_header("LIVECHECK -- live long-frame path on the real board")
+    apply_session_defaults(args)
+    sdr = open_sdr(args.uri, args.buffer_size)
+    cfg = configure_rx(sdr, args.sample_rate, args.rf_bandwidth, args.lo,
+                       args.gain0, args.gain1, roles=session_roles(args))
+    fs = cfg["sample_rate_hz"]
+    buf = int(getattr(sdr, "rx_buffer_size", args.buffer_size))
+    print(f"\n  {'preset':>8} {'queue':>12} {'mode':>6} {'reset ms':>9} {'read MSPS':>10} "
+          f"{'gap-risk':>9} {'frame ms':>9}  verdict")
+    safe = []
+    for ms in (50, 100, 200, 400):
+        n = int(round(ms * 1e-3 * fs))
+        kb = live_kernel_buffers(n, buf, fs)
+        mode = "reset" if kb > 4 and set_kernel_buffers(sdr, kb) else "flush"
+        if mode == "flush":
+            kb = 4
+        queue_s = kb * buf / fs
+        resets, reads, gaps, totals = [], [], 0, []
+        for _ in range(args.frames):
+            t0 = time.time()
+            if mode == "reset":
+                reset_rx(sdr)
+            else:
+                flush_rx(sdr, kb)
+            t1 = time.time()
+            capture_samples(sdr, n)
+            t2 = time.time()
+            resets.append(t1 - t0)
+            reads.append(n / (t2 - t1) / 1e6)
+            gaps += (t2 - t1) - n / fs > 0.9 * queue_s
+            totals.append(t2 - t0)
+        ok = gaps == 0
+        if ok:
+            safe.append(ms)
+        print(f"  {ms:6d}ms {kb:4d} ({queue_s * 1e3:4.0f}ms) {mode:>6} "
+              f"{np.median(resets) * 1e3:9.1f} {np.median(reads):10.2f} "
+              f"{gaps:4d}/{args.frames:<4d} {np.median(totals) * 1e3:9.0f}  "
+              f"{'OK' if ok else 'GAPS -- do not use live'}")
+    set_kernel_buffers(sdr, 4)
+    print()
+    if safe:
+        print(f"  Gap-free integration presets on this laptop/link: "
+              f"{', '.join(f'{m} ms' for m in safe)}.")
+    else:
+        print("  No preset was gap-free. Check the link (1 Gb/s?), close other apps, and")
+        print("  consider a lower sample rate. Record the table above in CLAUDE.md.")
+
+
 def cmd_selftest(args):
     print_header("SELFTEST -- DSP chain validation (no hardware needed)")
     dsp.run_self_tests()
@@ -2300,6 +2357,12 @@ def build_parser():
     cp.add_argument("--phase-std-threshold-deg", type=float, default=5.0)
     cp.add_argument("--max-file-bytes", type=int, default=EXFAT_SAFE_MAX_FILE_BYTES,
                      help="max bytes per capture chunk file (must stay under exFAT's 4 GiB limit)")
+
+    lc = sub.add_parser("livecheck",
+                        help="Bench check of live long frames on the board: buffer reset "
+                             "cost, read rate and gap risk per integration preset")
+    lc.add_argument("--lo", type=float, default=DEFAULT_LO_HZ)
+    lc.add_argument("--frames", type=int, default=15, help="frames per preset")
 
     mo = sub.add_parser("monitor",
                         help="Live inter-channel coherence readout -- use while aiming the "
@@ -2392,6 +2455,7 @@ def main():
         {
             "doctor": cmd_doctor,
             "selftest": cmd_selftest,
+            "livecheck": cmd_livecheck,
             "sweep": cmd_sweep,
             "gains": cmd_gains,
             "mapping": cmd_mapping,
