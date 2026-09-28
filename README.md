@@ -187,8 +187,8 @@ the short-range NO-GO stands (48 dB short at the old antenna).
 
 ### Bringing it home
 
-`captures/` is gitignored and lives on this exFAT drive; copy the day's
-`live_*` and `burst_*` somewhere else too. At home, no conda and no radio:
+`captures/` is gitignored and stays on this exFAT drive, the only copy of
+the recordings. At home, no conda and no radio:
 
 ```bash
 python3 radar_gui.py            # Live Radar -> "Replay capture..." -> pick live_* or burst_*
@@ -228,9 +228,8 @@ hasn't been observed on hardware. Note the frames/s the status line reports.
       are not debugging `DYLD_LIBRARY_PATH` in a field.
 - [ ] Check capture space. At 10 MSPS x 2ch x 4 bytes = 80 MB/s; `doctor`
       prints how many minutes of capture will fit.
-- [ ] Back up the source files somewhere off the exFAT drive (exFAT + field
-      conditions + no fsck = don't trust it as your only copy). `captures/`
-      is gitignored, so commit the code but copy the data separately.
+- [ ] Commit the code (`git status` clean). `captures/` is gitignored and
+      stays on this drive -- it is the only copy of the field data.
 
 ---
 

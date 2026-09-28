@@ -44,16 +44,17 @@ It switches itself off below 5 GB free.
   Cmd+K  mark with the note text (or type a note and press Enter)
   Cmd+B  burst: N seconds of gap-free I/Q to captures/burst_<label>_<time>/
 
-Live frames have gaps between them; bursts do not. Burst whenever you want
-data you can properly analyse. The display pauses during a burst.
-A dropped link reconnects by itself (up to 3 times, logged).
+Live frames have gaps between them. A burst is gap-free for its first
+~1.5-2.7 s (the laptop reads ~7.5 of the radio's 10 MSPS), hence 5 s bursts.
+The display pauses during a burst. A dropped link or a board reboot
+reconnects by itself (6 tries over ~70 s, logged).
 
 TODAY'S RUN ORDER
 -----------------
 The question today: do the new antennas improve clutter cancellation?
 
 1. baseline  nothing moving. Note coherence and the "cancellation" line.
-             Take 3 bursts of 10 s each.
+             Take 3 bursts (5 s each).
 2. GO/NO-GO  in Terminal (takes about a minute, no radio needed):
                python3 bring_up.py analyze captures/burst_baseline_<time> --short-range
              Write down the "short by N dB" (48 dB with the old antenna).
@@ -77,7 +78,7 @@ very low frames/s               keep Frame at 500000; keep Short range on
 
 AT HOME
 -------
-Copy captures/live_* and captures/burst_* off this drive first (not in git).
+The recordings stay in captures/ on this drive (not in git -- the only copy).
   python3 radar_gui.py   -> Live Radar -> Replay capture...  (no board needed)
   python3 bring_up.py analyze captures/<dir> --short-range
   python3 bring_up.py static  captures/burst_static-3m_<time> --event-start S --event-end S
