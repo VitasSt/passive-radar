@@ -34,6 +34,19 @@ from collections import deque
 
 import numpy as np
 from scipy import linalg as _linalg
+import scipy.fft as _sfft
+
+# All hot FFTs go through scipy.fft on every core (numpy's FFT is single
+# threaded). Same pocketfft algorithm, results equal to rounding (~1e-16).
+_FFT_WORKERS = -1
+
+
+def _fft(x, n=None, axis=-1):
+    return _sfft.fft(x, n, axis=axis, workers=_FFT_WORKERS)
+
+
+def _ifft(x, n=None, axis=-1):
+    return _sfft.ifft(x, n, axis=axis, workers=_FFT_WORKERS)
 
 
 # =============================================================================
@@ -260,9 +273,9 @@ def xcorr_lags(a, b, max_lag):
     b = np.asarray(b)
     n = min(len(a), len(b))
     n_fft = _next_pow2(n + max_lag)
-    A = np.fft.fft(a[:n], n_fft)
-    B = np.fft.fft(b[:n], n_fft)
-    return np.fft.ifft(A * np.conj(B))[:max_lag]
+    A = _fft(a[:n], n_fft)
+    B = _fft(b[:n], n_fft)
+    return _ifft(A * np.conj(B))[:max_lag]
 
 
 @dataclasses.dataclass
@@ -326,12 +339,17 @@ def coherence(ref, surv, fs=None, max_baseline_m=150.0, max_lag=None, probe_lag=
     probe = max(max_lag, min(int(probe_lag), n - 1))
 
     # Both signs of lag: which channel leads depends on antenna placement.
-    fwd = xcorr_lags(surv[:n], ref[:n], probe)
-    rev = xcorr_lags(ref[:n], surv[:n], probe)
+    # One zero-padded correlation holds both: its tail is the negative lags,
+    # and |xcorr(ref, surv)[j]| == |xcorr(surv, ref)[-j]| -- half the FFTs of
+    # correlating each way separately, identical magnitudes.
+    n_fft = _next_pow2(n + probe)
+    full = _ifft(_fft(surv[:n], n_fft) * np.conj(_fft(ref[:n], n_fft)))
+    fwd = full[:probe]
+    rev_mag = np.abs(full[(n_fft - np.arange(probe)) % n_fft])
     norm = np.sqrt(np.sum(np.abs(ref[:n]) ** 2) * np.sum(np.abs(surv[:n]) ** 2))
     if norm <= 0:
         return CoherenceResult(0.0, 0, max_lag, 0.0, 0)
-    mags = np.concatenate([np.abs(rev[:0:-1]), np.abs(fwd)]) / norm
+    mags = np.concatenate([rev_mag[:0:-1], np.abs(fwd)]) / norm
     lags = np.concatenate([-np.arange(probe - 1, 0, -1), np.arange(probe)])
 
     inside = np.abs(lags) <= max_lag
@@ -428,10 +446,10 @@ def _gram_and_rhs(ref, surv, n_taps, n_fft=None):
     n = min(len(ref), len(surv))
     if n_fft is None:
         n_fft = _next_pow2(n + n_taps)
-    R = np.fft.fft(ref[:n], n_fft)
-    S = np.fft.fft(surv[:n], n_fft)
-    c = np.fft.ifft(R * np.conj(R))[:n_taps]     # c[m] = sum_k ref[k] conj(ref[k-m])
-    d = np.fft.ifft(S * np.conj(R))[:n_taps]     # d[m] = sum_k surv[k] conj(ref[k-m])
+    R = _fft(ref[:n], n_fft)
+    S = _fft(surv[:n], n_fft)
+    c = _ifft(R * np.conj(R))[:n_taps]     # c[m] = sum_k ref[k] conj(ref[k-m])
+    d = _ifft(S * np.conj(R))[:n_taps]     # d[m] = sum_k surv[k] conj(ref[k-m])
     gram = _linalg.toeplitz(c, np.conj(c))
     return gram, d
 
@@ -525,14 +543,14 @@ def cancel_clean(ref, surv, max_delay=300, n_iter=32, n_batches=1, reg=1e-6):
         lo, hi = edges[b], edges[b + 1]
         r, s = ref[lo:hi], surv[lo:hi]
         n_fft = _next_pow2(len(r) + max_delay)
-        R = np.fft.fft(r, n_fft)
-        c = np.fft.ifft(R * np.conj(R))[:max_delay]   # autocorrelation, all candidate lags
+        R = _fft(r, n_fft)
+        c = _ifft(R * np.conj(R))[:max_delay]   # autocorrelation, all candidate lags
 
         active = []
         w = np.zeros(0, dtype=np.complex128)
         residual = s.copy()
         for _ in range(int(n_iter)):
-            score = np.abs(np.fft.ifft(np.fft.fft(residual, n_fft) * np.conj(R))[:max_delay])
+            score = np.abs(_ifft(_fft(residual, n_fft) * np.conj(R))[:max_delay])
             score[active] = -np.inf          # never re-pick a bin already in the model
             k = int(np.argmax(score))
             if not np.isfinite(score[k]):
@@ -543,7 +561,7 @@ def cancel_clean(ref, surv, max_delay=300, n_iter=32, n_batches=1, reg=1e-6):
             idx = np.array(active)
             diff = idx[:, None] - idx[None, :]
             gram = np.where(diff >= 0, c[np.abs(diff)], np.conj(c[np.abs(diff)]))
-            rhs = np.fft.ifft(np.fft.fft(s, n_fft) * np.conj(R))[idx]
+            rhs = _ifft(_fft(s, n_fft) * np.conj(R))[idx]
             w = _solve_regularised(gram, rhs, reg)
             model = np.zeros(len(s), dtype=np.complex128)
             for wi, di in zip(w, active):
@@ -644,12 +662,12 @@ def caf(ref, surv, fs, max_delay_samples=300, max_doppler_hz=4000.0,
     nfft = 1 << int(np.ceil(np.log2(seg)))
     s_blk = surv[d_max - 1: d_max - 1 + used].reshape(n_blocks, decim)
     r_idx = np.arange(n_blocks)[:, None] * decim + np.arange(seg)[None, :]
-    xc = np.fft.ifft(np.fft.fft(s_blk, nfft, axis=1)
-                     * np.conj(np.fft.fft(ref[r_idx], nfft, axis=1)), axis=1)
+    xc = _ifft(_fft(s_blk, nfft, axis=1)
+                     * np.conj(_fft(ref[r_idx], nfft, axis=1)), axis=1)
     # circular lag k of xc pairs s[i] with r[i - k]; delay d is lag d - (d_max-1)
     acc = xc[:, (np.arange(d_max) - (d_max - 1)) % nfft].T      # (d_max, n_blocks)
 
-    spec = np.fft.fftshift(np.fft.fft(acc, axis=1), axes=1)
+    spec = np.fft.fftshift(_fft(acc, axis=1), axes=1)
     dop = np.fft.fftshift(np.fft.fftfreq(n_blocks, d=decim / fs))
 
     # Undo the decimating boxcar's frequency response, |Dirichlet(f)| / decim.
