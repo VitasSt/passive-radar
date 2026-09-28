@@ -287,6 +287,11 @@ class CaptureReplay:
             total = int(self.meta["total_samples"])
             self.frame_list = [(o, self.frame_len, o / self.fs)
                                for o in range(0, total - self.frame_len + 1, self.frame_len)]
+        # Frames reaching past a capture's gap-free prefix (bring_up.stream_capture
+        # records an estimate) may contain dropped buffers: flag, don't hide.
+        gapfree = self.meta.get("gapfree_samples_estimate")
+        self.gap_risk = [gapfree is not None and off + n > int(gapfree)
+                         for off, n, _t in self.frame_list]
 
     def applied(self):
         m = self.meta

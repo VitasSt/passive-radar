@@ -138,6 +138,28 @@ batches, a car at +55 Hz lost 9 dB and showed a *mirror image at −101 Hz*,
 i.e. closing looked like receding. Fewer batches cost only 0.1–0.35 dB of
 cancellation on real data.
 
+**Integration** (default **200 ms**, 5 Hz Doppler cells; also 50 / 100 /
+400 ms) is the main resolution and sensitivity knob. Each doubling added
+~2.5–3.5 dB of margin for a car over the noise peaks on the 2026-09-28
+data: 50 → 400 ms took a car at 300 m from −2.5 to +4.5 dB, and at 780 m
+from +3.8 to +12.6 dB. 200 ms is the car default, because a car accelerating
+at 2 m/s² smears over ~1 Doppler cell there and ~4 at 400 ms. Range cells
+stay 30 m: that is the LTE carrier's bandwidth, not a setting.
+
+Long frames need a deeper radio buffer queue, which is sized automatically
+(17 kernel buffers at 200 ms) and reset before each frame. **This is not
+yet tested on the board**; if the reset fails it falls back to flushing.
+Every frame's read is timed, and a frame the laptop may not have read fast
+enough is flagged **POSSIBLE GAP** on the map, counted in the status line and
+logged. Raw I/Q is recorded every Nth frame at long integration (every 4th at
+200 ms): a 200 ms frame is 16 MB.
+
+The map: **zoom/pan** with the toolbar (it holds across frames; the Home
+button resets), **colour map** choice (viridis default), and **Hide panel**
+for full width. Tested and not adopted: a 2-D CA-CFAR like blah2's (guard 2,
+train 6). On this rig's small maps it found the injected cars far less often
+(17–50 % vs 50–83 %) than the per-range floor.
+
 ### What gets recorded (automatically, on every Start)
 
 `captures/live_YYYYMMDD_HHMMSS_<label>/`:

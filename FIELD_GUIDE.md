@@ -12,7 +12,9 @@ START
    then click DONE. Take your time on aiming the reference antenna.
    Let it re-tune the gains: the new antennas are far hotter than the old.
 4. Live Radar tab -> set a Session label (e.g. `baseline`, `car`) -> Start Live.
-   Short range (car/drone) is on by default.
+   Short range (car/drone) is on by default, with 200 ms integration
+   (5 Hz Doppler cells). If the status line starts counting POSSIBLE-GAP
+   frames, the laptop can't keep up: pick 100 ms under Integration.
 
 READING THE SCREEN
 ------------------
@@ -62,7 +64,8 @@ The question today: do the new antennas improve clutter cancellation?
              Take 3 bursts (5 s each).
 2. GO/NO-GO  in Terminal (takes about a minute, no radio needed):
                python3 bring_up.py analyze captures/burst_baseline_<time> --short-range
-             Write down the "short by N dB" (48 dB with the old antenna).
+             Write down the "short by N dB" (48.4 dB on 2026-09-28). Compare it
+             only at the default frame length: it changes with --frame-samples.
 3. car       drive AWAY from the tower's direction (backscatter). Both
              directions, 20 / 30 / 50 km/h. Each pass: note = speed and
              direction, Cmd+I, Cmd+B, Cmd+O.

@@ -575,6 +575,34 @@ def gapfree_samples_estimate(effective_msps, fs, queue_samples):
     return int(queue_samples / (fs / r - 1.0))
 
 
+# Worst host read rate seen on the board (2026-09-28: 6.47 MSPS during a
+# capture with disk writes; 8.4-8.7 bare). Live queue depth is sized for it.
+WORST_READ_MSPS = 6.0
+
+
+def live_kernel_buffers(frame_len, buffer_size, fs, read_msps=WORST_READ_MSPS, margin=1.5):
+    """Kernel buffers needed so one live frame is read gap-free.
+
+    Reading `frame_len` samples at `read_msps` against a radio producing
+    `fs` builds a backlog of frame_len * (fs/read - 1) samples; the queue must
+    hold it with margin, or the DMA overflows mid-frame and the frame has a
+    gap. Never below libiio's default 4.
+    """
+    lag = frame_len * (fs / (read_msps * 1e6) - 1.0)
+    return max(4, int(np.ceil(margin * max(lag, 0.0) / buffer_size)) + 1)
+
+
+def reset_rx(sdr):
+    """Drop everything queued by recreating the RX buffer, so the next read is
+    fresh data. The cheap alternative to reading out a deep stale queue.
+    Returns False where there is no libiio buffer to recreate (sim_board)."""
+    if getattr(sdr, "_rxadc", None) is None or not hasattr(sdr, "rx_destroy_buffer"):
+        return False
+    sdr.rx_destroy_buffer()
+    sdr._rx_init_channels()
+    return True
+
+
 def flush_rx(sdr, n_buffers):
     """Read and discard n buffers (stale kernel-queue data after a pause)."""
     for _ in range(n_buffers):
@@ -1524,7 +1552,7 @@ def cmd_monitor(args):
 # =============================================================================
 
 def stream_capture(sdr, outdir, n_samples, fs, sidecar_meta, max_file_bytes,
-                   progress_every=2.0):
+                   progress_every=2.0, restore_kernel_buffers=4):
     """Capture straight to disk, one buffer at a time, never holding it all in RAM.
 
     The old path accumulated every sample as complex128 in a list, concatenated
@@ -1605,7 +1633,7 @@ def stream_capture(sdr, outdir, n_samples, fs, sidecar_meta, max_file_bytes,
     finally:
         elapsed = time.time() - t0
         if deep:
-            set_kernel_buffers(sdr, 4)
+            set_kernel_buffers(sdr, restore_kernel_buffers)
         eff = (written / elapsed / 1e6) if elapsed > 0 else 0.0
         gapfree = gapfree_samples_estimate(eff, fs, queue_samples)
         if gapfree is not None and written:
@@ -1854,6 +1882,24 @@ def cmd_analyze(args):
         print(f"  LIVE recording: {len(frame_times)} separate {frame:,}-sample frames with "
               "gaps between them; using the recorded frame length and times")
     n_frames = min(int(args.frames), max(1, total // frame))
+    # Captures from the fast reader record how much of their start is
+    # gap-free (the host reads ~6.5-8.7 of the radio's 10 MSPS). Frames past
+    # that may contain dropped buffers -- a Doppler-smeared CAF that looks
+    # like data. Stay inside it unless told otherwise.
+    gapfree = meta.get("gapfree_samples_estimate")
+    if gapfree is not None and frame_times is None and int(gapfree) < total:
+        clean = int(gapfree) // frame
+        if not args.include_gaps:
+            if clean < 1:
+                raise BringUpError(
+                    f"Only the first {int(gapfree) / fs:.2f} s of this capture is gap-free, "
+                    f"shorter than one {frame / fs * 1e3:.0f} ms frame. Use a shorter "
+                    "--frame-samples, or --include-gaps to analyse anyway.")
+            if n_frames > clean:
+                print(f"  gap-free prefix: {int(gapfree) / fs:.2f} s -> analysing {clean} of "
+                      f"{n_frames} frame(s); later frames may contain dropped buffers "
+                      "(--include-gaps to analyse them anyway)")
+                n_frames = clean
     print(f"  {total:,} samples ({total / fs:.1f} s) at {fs / 1e6:.3f} MSPS, LO {lo_hz / 1e6:.3f} MHz")
     print(f"  {roles.describe()}")
     if "channel_roles" not in meta and args.ref_chan is None:
@@ -2292,6 +2338,8 @@ def build_parser():
                      help="delay bins to search (default: 300, or 32 with --short-range)")
     an.add_argument("--max-doppler", type=float, default=None,
                      help="Doppler half-span, Hz (default: 2000, or 400 with --short-range)")
+    an.add_argument("--include-gaps", action="store_true",
+                     help="analyse frames beyond the capture's recorded gap-free prefix too")
     an.add_argument("--floor", choices=list(dsp.FLOOR_MODES), default="range",
                      help="noise floor for peak SNR: 'range' = per delay bin (CFAR, default "
                           "since 2026-09-28), 'global' = one median for the whole map (old)")

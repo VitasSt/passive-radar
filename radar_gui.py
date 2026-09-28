@@ -63,7 +63,7 @@ from tkinter import ttk, scrolledtext, messagebox, filedialog
 # to embed matplotlib in a GUI app.
 import matplotlib
 from matplotlib.figure import Figure
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 
 import bring_up as bu  # reuse the verified dylib bootstrap + hardware layer
 import pcr_dsp as dsp  # the validated, self-tested processing chain
@@ -1872,6 +1872,7 @@ class LiveControl:
         self.paused = False
         self.step = 0
         self.replay_speed = 1.0
+        self.record_every = 1      # raw I/Q for every Nth frame (long frames are 16-32 MB)
 
 
 @dataclasses.dataclass
@@ -1885,6 +1886,7 @@ class LiveFrame:
     trail: list                # recent (range_m, doppler_hz) Kalman estimates
     lo_hz: float
     floor: str = "range"
+    gap_risk: bool = False
 
 
 class LiveStreamWorker(threading.Thread):
@@ -1933,6 +1935,7 @@ class LiveStreamWorker(threading.Thread):
         self.replay = replay
         self.self_amb = None
         self.session = None
+        self.queue_mode, self.kbufs, self.queue_s = "flush", self.FLUSH_BUFFERS, 0.052
 
     @staticmethod
     def _put_latest(q, item):
@@ -1955,6 +1958,23 @@ class LiveStreamWorker(threading.Thread):
             return float("inf")
 
     # -- frame sources ------------------------------------------------------
+    def _setup_queue(self, sdr, fs):
+        """Size libiio's kernel queue for this frame length (see
+        bu.live_kernel_buffers). Deep queues are emptied before each frame by
+        recreating the buffer ("reset") instead of reading out the stale data;
+        if the board refuses a deeper queue, frames fall back to the 4-buffer
+        flush and long ones get flagged as gap risks."""
+        n = self.params["frame_len"]
+        buf = int(getattr(sdr, "rx_buffer_size", self.cfg.buffer_size))
+        want = bu.live_kernel_buffers(n, buf, fs)
+        self.queue_mode, self.kbufs = "flush", self.FLUSH_BUFFERS
+        if want > self.FLUSH_BUFFERS and bu.set_kernel_buffers(sdr, want):
+            self.queue_mode, self.kbufs = "reset", want
+        self.queue_s = self.kbufs * buf / fs
+        if self.session is not None:
+            self.session.mark(f"radio queue: {self.kbufs} kernel buffers ({self.queue_s * 1e3:.0f} ms), "
+                              f"{self.queue_mode} before each {n / fs * 1e3:.0f} ms frame", kind="system")
+
     def _radio_frames(self, sdr, applied, roles):
         n = self.params["frame_len"]
         fs = applied["sample_rate_hz"]
@@ -1963,17 +1983,30 @@ class LiveStreamWorker(threading.Thread):
                 seconds, label = self.control.burst
                 self.control.burst = None
                 self._burst(sdr, applied, roles, seconds, label)
-            bu.flush_rx(sdr, self.FLUSH_BUFFERS)
+            if self.queue_mode == "reset":
+                try:
+                    bu.reset_rx(sdr)
+                except Exception as e:  # noqa: BLE001 -- untested on the board as of 2026-09-29
+                    self.session.mark(f"buffer reset failed ({e}); flushing instead", kind="system")
+                    self.queue_mode = "flush"
+            if self.queue_mode == "flush":
+                bu.flush_rx(sdr, self.kbufs)
             t_start = time.time()
             ch0, ch1 = bu.capture_samples(sdr, n)
-            yield ch0, ch1, t_start + 0.5 * n / fs
+            t_read = max(time.time() - t_start, 1e-6)
+            # Backlog at the end of the read is fs*t_read - n samples; past the
+            # queue's capacity the DMA dropped data somewhere in this frame.
+            lag = t_read - n / fs
+            info = {"read_msps": round(n / t_read / 1e6, 2),
+                    "gap_risk": bool(lag > 0.9 * self.queue_s)}
+            yield ch0, ch1, t_start + 0.5 * n / fs, info
 
     def _replay_frames(self):
         """Recorded frames, paced to their recorded times x replay_speed,
         honouring pause and single-frame steps from the transport controls."""
         ctl = self.control
         t_prev = wall_prev = None
-        for ch0, ch1, t_rel in self.replay:
+        for k, (ch0, ch1, t_rel) in enumerate(self.replay):
             while ctl.paused and ctl.step <= 0 and not self.stop_event.is_set():
                 self.stop_event.wait(0.05)
                 t_prev = None                      # don't "catch up" after a pause
@@ -1984,7 +2017,7 @@ class LiveStreamWorker(threading.Thread):
                 if wait > 0:
                     self.stop_event.wait(min(wait, 5.0))
             t_prev, wall_prev = t_rel, time.time()
-            yield ch0, ch1, t_rel
+            yield ch0, ch1, t_rel, {"gap_risk": bool(self.replay.gap_risk[k])}
 
     @staticmethod
     def _not_connected():
@@ -2009,6 +2042,7 @@ class LiveStreamWorker(threading.Thread):
             return None, None
         self.session.mark("reconnected", kind="system")
         self._status("configured", applied)
+        self._setup_queue(sdr, applied["sample_rate_hz"])
         return sdr, _Prefetcher(self._radio_frames(sdr, applied, cfg.roles), self.stop_event)
 
     # -- burst: N seconds of CONTIGUOUS I/Q, processing paused ----------------
@@ -2041,7 +2075,8 @@ class LiveStreamWorker(threading.Thread):
         bu.flush_rx(sdr, self.FLUSH_BUFFERS)
         try:
             written, files, _interrupted, elapsed = bu.stream_capture(
-                sdr, outdir, n, fs, sidecar, bu.EXFAT_SAFE_MAX_FILE_BYTES)
+                sdr, outdir, n, fs, sidecar, bu.EXFAT_SAFE_MAX_FILE_BYTES,
+                restore_kernel_buffers=self.kbufs)
         except bu.BringUpError as e:     # e.g. not enough disk: a refusal, not a link fault
             self.session.mark(f"burst refused: {e}", kind="burst")
             self._status("burst_done", f"Burst NOT taken: {e}")
@@ -2106,6 +2141,7 @@ class LiveStreamWorker(threading.Thread):
         self._status("configured", applied)
         self._status("session", self.session)
         if frames is None:
+            self._setup_queue(sdr, fs)
             frames = _Prefetcher(self._radio_frames(sdr, applied, roles), self.stop_event)
         else:
             self._status("replay_total", len(self.replay))
@@ -2118,12 +2154,13 @@ class LiveStreamWorker(threading.Thread):
         trail = collections.deque(maxlen=40)
         frame_count, index = 0, 0
         fails = 0
+        gaps = 0
         t_last = time.time()
         t0 = self.session.t0
         try:
             while not self.stop_event.is_set():
                 try:
-                    ch0, ch1, t_frame = next(frames)
+                    ch0, ch1, t_frame, info = next(frames)
                 except StopIteration:
                     if self.replay is not None and not self.stop_event.is_set():
                         self._status("replay_end", None)
@@ -2148,7 +2185,7 @@ class LiveStreamWorker(threading.Thread):
                 t_proc = time.time()
 
                 iq_file = None
-                if ctl.record_iq and self.replay is None:
+                if ctl.record_iq and self.replay is None and index % max(1, ctl.record_every) == 0:
                     if index % 20 == 0 and self._free_bytes() < self.MIN_FREE_BYTES:
                         ctl.record_iq = False
                         self.session.mark("raw I/Q recording OFF: under "
@@ -2223,12 +2260,16 @@ class LiveStreamWorker(threading.Thread):
                     "tbd": {"confirmed": verdict.confirmed, "reason": verdict.reason},
                     "kf": kst.to_dict(),
                     "iq_file": iq_file,
+                    "gap_risk": info.get("gap_risk", False),
+                    "read_msps": info.get("read_msps"),
                     "proc_ms": round((time.time() - t_proc) * 1e3, 1),
                 }
                 self.session.log_frame(rec)
                 self.q["track"].put(rec)
                 self.q["hist"].put(LiveFrame(
-                    index, t_rel, _slim(frame), verdict, kst, list(trail), lo_hz, ctl.floor))
+                    index, t_rel, _slim(frame), verdict, kst, list(trail), lo_hz, ctl.floor,
+                    info.get("gap_risk", False)))
+                gaps += info.get("gap_risk", False)
 
                 index += 1
                 frame_count += 1
@@ -2238,7 +2279,8 @@ class LiveStreamWorker(threading.Thread):
                         "fps": frame_count / (now - t_last),
                         "frames": index,
                         "recorded_bytes": self.session.bytes_written,
-                        "recorded_frames": len(self.session.frames)})
+                        "recorded_frames": len(self.session.frames),
+                        "gap_frames": gaps})
                     frame_count = 0
                     t_last = now
         finally:
@@ -2321,9 +2363,13 @@ class RangeDopplerPanel(ttk.Frame):
     peak, cyan = the Kalman track and its recent trail.
     """
 
+    COLORMAPS = ("viridis", "inferno", "turbo", "magma")
+
     def __init__(self, parent, control):
         super().__init__(parent)
         self.control = control
+        bar = ttk.Frame(self)
+        bar.pack(fill="x")
         body = ttk.Frame(self)
         body.pack(fill="both", expand=True)
 
@@ -2331,6 +2377,19 @@ class RangeDopplerPanel(ttk.Frame):
         self.ax = self.fig.add_subplot(111)
         self.canvas = FigureCanvasTkAgg(self.fig, master=body)
         self.canvas.get_tk_widget().pack(side="left", fill="both", expand=True)
+        # Zoom / pan / home / save -- matplotlib's own toolbar. The map keeps
+        # the zoom across frames: limits are only reset when the geometry
+        # (window, frame length) changes.
+        self.toolbar = NavigationToolbar2Tk(self.canvas, bar, pack_toolbar=False)
+        self.toolbar.pack(side="left")
+        ttk.Label(bar, text="Colours:").pack(side="left", padx=(12, 2))
+        self.cmap_var = tk.StringVar(value="viridis")
+        cm = ttk.Combobox(bar, textvariable=self.cmap_var, width=8, state="readonly",
+                          values=list(self.COLORMAPS))
+        cm.pack(side="left")
+        cm.bind("<<ComboboxSelected>>", lambda _e: self._on_cmap())
+        self.panel_btn = ttk.Button(bar, text="Hide panel", command=self._toggle_panel)
+        self.panel_btn.pack(side="left", padx=(12, 0))
         self.im = self.mask_im = self.sec = None
         self._geom = None
         # Blitting: after one full draw, frames redraw only the plot area
@@ -2343,6 +2402,7 @@ class RangeDopplerPanel(ttk.Frame):
 
         side = ttk.Frame(body, padding=12, width=240)
         side.pack(side="left", fill="y")
+        self.side = side
         ttk.Label(side, text="Per-frame SNR threshold (dB):").pack(anchor="w")
         self.threshold_var = tk.StringVar(value=f"{control.snr_threshold_db:g}")
         ttk.Entry(side, textvariable=self.threshold_var, width=8).pack(anchor="w", pady=(0, 6))
@@ -2386,6 +2446,26 @@ class RangeDopplerPanel(ttk.Frame):
 
     def _on_full_draw(self, _event):
         self._blit_ready = True
+
+    def _cmap(self):
+        cmap = matplotlib.colormaps[self.cmap_var.get()].copy()
+        cmap.set_bad("black")
+        return cmap
+
+    def _on_cmap(self):
+        if self.im is not None:
+            self.im.set_cmap(self._cmap())
+            self._blit_ready = False
+            self.canvas.draw_idle()
+
+    def _toggle_panel(self):
+        """Give the map the full width, or bring the readout panel back."""
+        if self.side.winfo_ismapped():
+            self.side.pack_forget()
+            self.panel_btn.configure(text="Show panel")
+        else:
+            self.side.pack(side="left", fill="y")
+            self.panel_btn.configure(text="Hide panel")
 
     def _on_floor_toggle(self):
         rng = bool(self.cfar_var.get())
@@ -2449,7 +2529,8 @@ class RangeDopplerPanel(ttk.Frame):
         scale, unit = (1e3, "km") if rng_m[-1] > 3000 else (1.0, "m")
 
         geom = (caf_db.shape, float(dop[0]), float(dop[-1]), float(rng_m[-1]), round(lf.lo_hz))
-        if geom != self._geom:
+        new_axes = geom != self._geom
+        if new_axes:
             self._setup_axes(caf_res, lf.lo_hz, scale, unit)
             self._geom = geom
         x0, x1 = _extent(rng_m / scale)
@@ -2471,9 +2552,7 @@ class RangeDopplerPanel(ttk.Frame):
         else:
             vmax = float(np.nanmax(caf_db[eligible])) if eligible.any() else float(np.nanmax(caf_db))
         if self.im is None:
-            cmap = matplotlib.colormaps["inferno"].copy()
-            cmap.set_bad("black")
-            self.im = self.ax.imshow(caf_db, aspect="auto", origin="lower", cmap=cmap,
+            self.im = self.ax.imshow(caf_db, aspect="auto", origin="lower", cmap=self._cmap(),
                                      extent=extent, vmin=vmax - span, vmax=vmax,
                                      interpolation="nearest")
             self.cbar = self.fig.colorbar(self.im, ax=self.ax, pad=0.12, label=cbar_label)
@@ -2501,10 +2580,14 @@ class RangeDopplerPanel(ttk.Frame):
         else:
             self.trail_ln.set_data([], [])
             self.kf_pt.set_data([], [])
-        self.ax.set_xlim(x0, x1)
-        self.ax.set_ylim(y0, y1)
+        if new_axes:                   # keep the user's zoom otherwise
+            self.ax.set_xlim(x0, x1)
+            self.ax.set_ylim(y0, y1)
+            self.toolbar.update()      # "Home" = this full view
         self.status_txt.set_text(f"frame {lf.index}  t={lf.t_rel:6.1f} s  "
-                                 f"coh {frame.coherence.value:.2f}")
+                                 f"coh {frame.coherence.value:.2f}"
+                                 + ("   POSSIBLE GAP: host fell behind the radio" if lf.gap_risk else ""))
+        self.status_txt.set_color("#ff6b6b" if lf.gap_risk else "white")
 
         verdict = lf.verdict
         if verdict.confirmed:
@@ -2785,7 +2868,19 @@ class LiveRadarTab(ttk.Frame):
         self.replay_btn = ttk.Button(controls, text="Replay capture...", command=self.on_replay)
         self.replay_btn.pack(side="left", padx=(6, 0))
 
-        field(controls, "Frame (samples):", "frame_len", 500000)
+        # Integration time (CPI) sets the Doppler resolution (1/CPI) and the
+        # coherent gain. Measured 2026-09-29 on the gap-free parts of the
+        # 09-28 captures with an injected car: each doubling added ~2.5-3.5 dB
+        # of margin over the noise peaks (50 -> 400 ms: +7 to +9 dB). 200 ms is
+        # the car default: a car accelerating at 2 m/s^2 smears over ~1
+        # Doppler cell there, ~4 at 400 ms.
+        ttk.Label(controls, text="Integration:").pack(side="left", padx=(10, 2))
+        self.cpi_var = tk.StringVar(value="200 ms (5 Hz)")
+        cpi = ttk.Combobox(controls, textvariable=self.cpi_var, width=13, state="readonly",
+                           values=list(self.CPI_PRESETS))
+        cpi.pack(side="left")
+        cpi.bind("<<ComboboxSelected>>", lambda _e: self._on_cpi())
+        field(controls, "= samples:", "frame_len", 2_000_000)
         field(controls, "Max Doppler (Hz):", "max_doppler_hz", 2000)
         field(controls, "Max delay (samples):", "max_delay_samples", 300)
 
@@ -2823,6 +2918,10 @@ class LiveRadarTab(ttk.Frame):
         self.record_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(rec_row, text="Record raw I/Q", variable=self.record_var,
                         command=self._on_record_toggle).pack(side="left")
+        ttk.Label(rec_row, text="every").pack(side="left", padx=(4, 2))
+        self.record_every_var = tk.StringVar(value="4")
+        ttk.Entry(rec_row, textvariable=self.record_every_var, width=3).pack(side="left")
+        ttk.Label(rec_row, text="frames").pack(side="left", padx=(2, 0))
         ttk.Label(rec_row, text="Session label:").pack(side="left", padx=(10, 2))
         self.label_var = tk.StringVar(value="")
         ttk.Entry(rec_row, textvariable=self.label_var, width=12).pack(side="left")
@@ -2898,6 +2997,7 @@ class LiveRadarTab(ttk.Frame):
         self.short_range_var.set(True)
         self._on_short_range_toggle()
         self._saved_search = ("2000", "300", "8")
+        self._on_cpi()
 
     # -- transport: pause, step, scrub (live and replay) ------------------------
     HIST_MAX = 1500          # frames kept for scrubbing (~40-70 kB each, slimmed)
@@ -3044,6 +3144,21 @@ class LiveRadarTab(ttk.Frame):
                 self.hist_pos = max(0, self.hist_pos - drop)
 
     # -- settings -----------------------------------------------------------
+    #: integration presets: label -> (seconds, raw I/Q recorded every Nth frame)
+    CPI_PRESETS = {"50 ms (20 Hz)": (0.05, 1), "100 ms (10 Hz)": (0.10, 1),
+                   "200 ms (5 Hz)": (0.20, 4), "400 ms (2.5 Hz)": (0.40, 8)}
+
+    def _on_cpi(self):
+        """Apply an integration preset: frame length, raw-recording interval
+        (a 200 ms frame is 16 MB -- every frame would be ~150 GB/hour), and the
+        short-range ECA-B batch cap, which depends on the frame length."""
+        secs, every = self.CPI_PRESETS[self.cpi_var.get()]
+        self.param_vars["frame_len"].set(str(int(round(secs * self.app.cfg.sample_rate))))
+        self.record_every_var.set(str(every))
+        if self.short_range_var.get():
+            self.param_vars["batches"].set(str(self._short_range_batches()))
+            self._refresh_short_range_note()
+
     def _on_short_range_toggle(self):
         """Rewrite the search fields so what is applied is what is displayed.
 
@@ -3140,6 +3255,10 @@ class LiveRadarTab(ttk.Frame):
             messagebox.showwarning("Hardware busy", f"Board is busy with '{self.app.hw_busy.label}'.")
             return
         self.control.record_iq = bool(self.record_var.get())
+        try:
+            self.control.record_every = max(1, int(self.record_every_var.get()))
+        except ValueError:
+            self.control.record_every = 1
         self.control.burst = None
         self.control.reset_track = False
         self.control.paused, self.control.step = False, 0
@@ -3242,8 +3361,10 @@ class LiveRadarTab(ttk.Frame):
                         rec = (f" | recorded {payload['recorded_frames']} frames, "
                                f"{payload['recorded_bytes'] / 1e9:.2f} GB"
                                f" | {self._free_gb():.0f} GB free")
+                    gaps = payload.get("gap_frames", 0)
+                    gap = f" | {gaps} POSSIBLE-GAP frames" if gaps else ""
                     self.status_var.set(f"{base} | {payload['fps']:.2f} frames/s | "
-                                        f"frame {payload['frames']}{rec}")
+                                        f"frame {payload['frames']}{rec}{gap}")
                 elif kind == "burst":
                     self.status_var.set(payload)
                 elif kind == "burst_done":

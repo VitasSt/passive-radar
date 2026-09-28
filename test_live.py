@@ -94,6 +94,12 @@ def main():
     print("\nShort range mode")
     check("GUI opens in short-range mode (cars are the target class)",
           tab.short_range_var.get() and tab.param_vars["max_delay_samples"].get() == "32")
+    check("default integration is 200 ms: 2 M samples, raw I/Q every 4th frame, 4 batches",
+          tab.param_vars["frame_len"].get() == "2000000" and tab.record_every_var.get() == "4"
+          and tab.param_vars["batches"].get() == "4")
+    # The checks below were written for 50 ms frames; section 2c covers 200 ms.
+    tab.cpi_var.set("50 ms (20 Hz)")
+    tab._on_cpi()
     tab.on_burst()
     check("burst shortcut does nothing with no session running", tab.control.burst is None)
     tab.short_range_var.set(True)
@@ -221,6 +227,31 @@ def main():
           and abs(rframes[-1]["kf"]["range_m"] - frames[-1]["kf"]["range_m"]) < 1e-6)
     check("replay did not write raw I/Q again",
           not os.path.exists(os.path.join(outdir, "replays", rdirs[0], "capture_meta.json")))
+
+    # --- 2c. the 200 ms default with the simulated car --------------------------
+    print("\n200 ms integration (the default) with the simulated car")
+    tab.cpi_var.set("200 ms (5 Hz)")
+    tab._on_cpi()
+    tab.label_var.set("cpi200")
+    RADIO.add_target(TARGET_RANGE_M, TARGET_RDOT, amp=0.03)
+    ok = run_live(app, tab, [(0.0, tab.on_start), (9.0, tab.on_stop)], timeout=60)
+    cdir = os.path.join(outdir, [d for d in os.listdir(outdir) if d.endswith("_cpi200")][0])
+    cfr = read_jsonl(os.path.join(cdir, "frames.jsonl"))
+    cev = [e["text"] for e in read_jsonl(os.path.join(cdir, "events.jsonl"))]
+    late = [f for f in cfr if f["t_rel"] > 3 and f["det"]]
+    fd_true = RADIO.target_truth()[1]
+    check("200 ms frames run and are logged", ok and len(cfr) >= 5, f"{len(cfr)} frames")
+    check("raw I/Q recorded for every 4th frame only",
+          [f["i"] for f in cfr if f["iq_file"]] == [f["i"] for f in cfr if f["i"] % 4 == 0])
+    check("radio queue set-up is logged (sim has no libiio buffer: flush mode)",
+          any(t.startswith("radio queue:") and "flush" in t for t in cev), str([t for t in cev if "queue" in t]))
+    check("every frame carries a gap-risk flag and read rate",
+          all("gap_risk" in f and f["read_msps"] for f in cfr))
+    check("5 Hz Doppler cells put the car within one cell of its true Doppler",
+          len(late) > 0 and all(abs(f["det"]["doppler_hz"] - fd_true) <= 5.5 for f in late),
+          f"{[round(f['det']['doppler_hz'], 1) for f in late]} vs {fd_true:.1f} Hz")
+    tab.cpi_var.set("50 ms (20 Hz)")
+    tab._on_cpi()
 
     # --- 4b. replay transport: pause, step, scrub, resume ----------------------
     print("\nReplay transport controls")
