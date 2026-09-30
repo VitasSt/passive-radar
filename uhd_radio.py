@@ -162,6 +162,7 @@ ALIGN_FALLBACK_LOS = (796e6, 806e6, 942e6, 1842.5e6)
 ALIGN_SAMPLES = 1 << 18
 ALIGN_MIN_RHO = 0.3                # correlation needed to trust the lag
 ALIGN_FRAC_TOL = 0.35              # |fractional lag - integer lag| allowed
+ALIGN_EARLY_RATIO = 2.0            # "chan0 early" evidence: rho(-1) >= this x rho(0)
 
 
 def channel_lag(ch0, ch1, fs, max_lag=2):
@@ -606,18 +607,39 @@ class UhdRadio:
                 # would have mis-corrected it.
                 m["trusted"] = bool(rho_pk >= ALIGN_MIN_RHO and np.isfinite(frac)
                                     and abs(frac - peak) <= ALIGN_FRAC_TOL and abs(peak) <= 1)
+                # Earliest-arrival evidence of the slip. On one tripod nothing
+                # reaches the surveillance antenna EARLIER than the direct path
+                # reaches the reference -- reflections only arrive later -- so
+                # a peak at lag -1 well above lag 0 can only be the board's
+                # slip. This still works when the surveillance antenna faces
+                # away (field 2026-09-30: all 5 bands peaked at -1, e.g. 0.54
+                # vs 0.05, while reflections spoiled the phase-slope delay).
+                m["early"] = bool(peak == -1 and rho_pk >= ALIGN_MIN_RHO
+                                  and rho_pk >= ALIGN_EARLY_RATIO * rho0)
                 tried.append(m)
                 if m["trusted"]:
                     trusted.append(m)
                     if sum(t["peak_lag"] == peak for t in trusted) >= 2:
                         break                           # two bands agree
+                early = [t for t in tried if t["early"]]
+                if len(early) >= 2 and not any(t["peak_lag"] == 0 for t in trusted):
+                    break
             if self.rx_lo != lo0:
                 self.rx_lo = lo0
                 self._read_raw(ALIGN_SAMPLES // 4)
             peaks = {t["peak_lag"] for t in trusted}
+            early = [t for t in tried if t["early"]]
             best = (max(trusted, key=lambda t: t["rho_peak"]) if trusted
                     else max(tried, key=lambda t: t["rho_peak"]))
-            if len(peaks) != 1:               # none trusted, or trusted bands disagree
+            method = "phase-slope agreement"
+            if len(early) >= 2 and 0 not in peaks and peaks <= {-1}:
+                # Earliest-arrival rule: needs two bands, and no clean band
+                # saying "aligned" (a reflection can make a SLIPPED channel
+                # look aligned, never an aligned one look slipped).
+                verdict, delay, slip = "corrected", (0, 1), 1
+                best = max(early, key=lambda t: t["rho_peak"])
+                method = "earliest arrival (surveillance cannot lead the direct path)"
+            elif len(peaks) != 1:               # none trusted, or trusted bands disagree
                 verdict, delay, slip = "unverified", (0, 0), None
             else:
                 peak = peaks.pop()
@@ -625,7 +647,7 @@ class UhdRadio:
                 verdict = "aligned" if peak == 0 else "corrected"
                 delay = {0: (0, 0), -1: (0, 1), 1: (1, 0)}[peak]   # delay the early channel
             self._delay = delay
-            self.alignment = {"verdict": verdict, "slip_samples": slip,
+            self.alignment = {"verdict": verdict, "slip_samples": slip, "method": method,
                               "delay": list(delay), "measured": best, "tried": tried}
             return self.alignment
 

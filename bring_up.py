@@ -1813,8 +1813,65 @@ def cmd_monitor(args):
 # Mode 7: capture -- radar data, streamed to disk
 # =============================================================================
 
+# B210 captures up to this size are received into RAM in one burst and written
+# afterwards. Measured in the field 2026-09-30: a 5 s capture streamed to the
+# external USB exFAT drive (captures/) overflowed twice and lost 0.43 s, the
+# first gap 55 ms in; the same capture to the internal disk had 0 overflows.
+# 2 GiB = ~27 s at 10 MSPS (peak RAM ~2x that with a slip correction).
+UHD_RAM_CAPTURE_BYTES = 2 * 1024 ** 3
+
+
+def _ram_capture(sdr, outdir, n_samples, fs, sidecar_meta, max_file_bytes):
+    """B210: receive the whole capture in one timed burst, THEN write it."""
+    check_free_space(outdir, n_samples * CAPTURE_DTYPE.itemsize)
+    print(f"    receiving {n_samples / fs:.1f} s into RAM (no disk writes while the radio "
+          "streams), then writing ...")
+    t0 = time.time()
+    rows = sdr.read_rows(n_samples)
+    t_rx = time.time() - t0
+    ovf, dropped, first_gap = sdr.last_overflows, sdr.last_dropped_samples, sdr.last_first_gap
+    rows_per_file = int(max_file_bytes // CAPTURE_DTYPE.itemsize)
+    files = []
+    for idx, start in enumerate(range(0, n_samples, rows_per_file)):
+        fname = f"capture_{idx:04d}.npy"
+        fpath = os.path.join(outdir, fname)
+        np.save(fpath, rows[start:start + rows_per_file])
+        files.append({"file": fname, "samples": int(min(rows_per_file, n_samples - start)),
+                      "bytes": os.path.getsize(fpath)})
+    elapsed = time.time() - t0
+    if ovf:
+        print(f"    GAPS: {ovf} overflow(s), {dropped:,} samples dropped; gap-free for the "
+              f"first {min(first_gap or 0, n_samples) / fs:.1f} s (measured, not estimated)")
+    sidecar = dict(sidecar_meta)
+    sidecar.update({
+        "backend": "uhd",
+        "capture_path": "ram",
+        "overflows": int(ovf),
+        "dropped_samples": int(dropped),
+        "gapfree_samples_estimate": int(n_samples if first_gap is None else min(first_gap, n_samples)),
+        "gapfree_measured": True,
+        "dtype": "structured: [('ch0_i','<i2'),('ch0_q','<i2'),('ch1_i','<i2'),('ch1_q','<i2')]",
+        "bytes_per_sample_row": CAPTURE_DTYPE.itemsize,
+        "total_samples": int(n_samples),
+        "samples_per_file_max": rows_per_file,
+        "n_files": len(files),
+        "files": files,
+        "interrupted": False,
+        "wall_clock_s": elapsed,
+        "receive_s": t_rx,
+        "effective_msps": n_samples / t_rx / 1e6 if t_rx > 0 else 0.0,
+    })
+    with open(os.path.join(outdir, "capture_meta.json"), "w") as f:
+        json.dump(sidecar, f, indent=2)
+    # stream_stats is what cmd_capture / the live burst report from
+    sdr.stream_stats = {"overflows": int(ovf), "dropped_samples": int(dropped),
+                        "first_gap_row": first_gap, "rows": int(n_samples)}
+    return n_samples, files, False, t_rx
+
+
 def stream_capture(sdr, outdir, n_samples, fs, sidecar_meta, max_file_bytes,
-                   progress_every=2.0, restore_kernel_buffers=4):
+                   progress_every=2.0, restore_kernel_buffers=4,
+                   ram_limit_bytes=UHD_RAM_CAPTURE_BYTES):
     """Capture straight to disk, one buffer at a time, never holding it all in RAM.
 
     The old path accumulated every sample as complex128 in a list, concatenated
@@ -1833,6 +1890,8 @@ def stream_capture(sdr, outdir, n_samples, fs, sidecar_meta, max_file_bytes,
     gap-free prefix is the row where the first one happened.
     """
     os.makedirs(outdir, exist_ok=True)
+    if is_uhd(sdr) and n_samples * CAPTURE_DTYPE.itemsize <= ram_limit_bytes:
+        return _ram_capture(sdr, outdir, n_samples, fs, sidecar_meta, max_file_bytes)
     check_free_space(outdir, n_samples * CAPTURE_DTYPE.itemsize)
 
     rows_per_file = int(max_file_bytes // CAPTURE_DTYPE.itemsize)

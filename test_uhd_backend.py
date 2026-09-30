@@ -245,7 +245,8 @@ def unit_checks():
     n = 3_000_000
     # 1,000,003 rows per chunk file: buffers straddle every file boundary.
     written, files, _intr, _el = quiet(bu.stream_capture, sdr, out, n, 10e6, {"x": 1},
-                                       1_000_003 * bu.CAPTURE_DTYPE.itemsize)[0]
+                                       1_000_003 * bu.CAPTURE_DTYPE.itemsize,
+                                       ram_limit_bytes=0)[0]
     meta = json.load(open(os.path.join(out, "capture_meta.json")))
     r = np.concatenate([np.load(os.path.join(out, f["file"]))["ch0_i"] for f in files])
     check("stream_capture: continuous stream, exact length, 3 chunk files",
@@ -267,7 +268,8 @@ def unit_checks():
             S.inject_overflow(drop=123_456)
         return orig()
     sdr.rx_rows = rows_with_overflow
-    quiet(bu.stream_capture, sdr, out, n, 10e6, {}, bu.EXFAT_SAFE_MAX_FILE_BYTES)
+    quiet(bu.stream_capture, sdr, out, n, 10e6, {}, bu.EXFAT_SAFE_MAX_FILE_BYTES,
+          ram_limit_bytes=0)
     sdr.rx_rows = orig
     meta = json.load(open(os.path.join(out, "capture_meta.json")))
     check("an overflow mid-capture: counted, samples lost measured, prefix ends there",
@@ -275,6 +277,22 @@ def unit_checks():
           and 5 * (1 << 17) <= meta["gapfree_samples_estimate"] <= 6 * (1 << 17),
           f"{meta['overflows']} overflow, {meta['dropped_samples']} dropped, "
           f"prefix {meta['gapfree_samples_estimate']:,}")
+    out = tempfile.mkdtemp(prefix="uhd-ram-")
+    S.inject_overflow(drop=77_000, after_recvs=3)
+    n0 = len(S.commands)
+    quiet(bu.stream_capture, sdr, out, n, 10e6, {}, 1_000_003 * bu.CAPTURE_DTYPE.itemsize)
+    meta = json.load(open(os.path.join(out, "capture_meta.json")))
+    r = np.concatenate([np.load(os.path.join(out, f["file"]))["ch0_i"] for f in meta["files"]])
+    check("RAM path (external-drive fix): one burst, no streaming, then chunk files",
+          meta["capture_path"] == "ram" and meta["total_samples"] == n and len(meta["files"]) == 3
+          and len(r) == n and S.commands[n0][0] == "num_done"
+          and not any(c[0] == "start_cont" for c in S.commands[n0:]))
+    check("RAM path counts an overflow and measures the gap-free prefix",
+          meta["overflows"] == 1 and meta["dropped_samples"] >= 77_000
+          and meta["gapfree_samples_estimate"] == 3 * uhd_radio.RECV_CHUNK,
+          f"{meta['overflows']} ovf, {meta['dropped_samples']} dropped, prefix {meta['gapfree_samples_estimate']}")
+    check("... and reports it where capture / the live burst look (stream_stats)",
+          sdr.stream_stats["overflows"] == 1)
     rep_meta = dsp.load_capture(out, max_samples=1000)
     check("the capture loads through pcr_dsp.load_capture", len(rep_meta[0]) == 1000)
     S.ramp = False
@@ -303,7 +321,8 @@ def unit_checks():
     check("... sample-exact on the ramp: chan0 == chan1 after correction",
           np.array_equal(c0, c1) and np.all(np.diff(c0.real.astype(np.int64)) % 4000 == 1))
     out = tempfile.mkdtemp(prefix="uhd-slip-")
-    quiet(bu.stream_capture, sdr, out, 1_000_000, 10e6, {}, 400_003 * bu.CAPTURE_DTYPE.itemsize)
+    quiet(bu.stream_capture, sdr, out, 1_000_000, 10e6, {}, 400_003 * bu.CAPTURE_DTYPE.itemsize,
+          ram_limit_bytes=0)
     meta = json.load(open(os.path.join(out, "capture_meta.json")))
     r = np.concatenate([np.load(os.path.join(out, f["file"])) for f in meta["files"]])
     check("streamed capture: aligned and contiguous across blocks and chunk files",
@@ -325,6 +344,32 @@ def unit_checks():
           al["verdict"] == "unverified" and len(al["tried"]) == 1 + len(uhd_radio.ALIGN_FALLBACK_LOS)
           and "UNVERIFIED" in text and sdr.rx_lo == 1828000000 and al["delay"] == [0, 0],
           f"{al['verdict']}, {len(al['tried'])} tried, LO {sdr.rx_lo}")
+    bu.close_sdr(sdr)
+    # Shielded geometry: slipped open, surveillance mostly a reflection.
+    S.slip = 1
+    sdr = open_radio()
+    S.slip = 0
+    real_lag = uhd_radio.channel_lag
+    uhd_radio.channel_lag = lambda a, b, fs, max_lag=2: (-1, 3.1, 0.55, 0.12)   # as measured
+    try:
+        cfg, text = quiet(bu.configure_rx, sdr, 10e6, 10e6, 1828e6, 40, 40)
+    finally:
+        uhd_radio.channel_lag = real_lag
+    al = cfg["channel_alignment"]
+    check("shielded surveillance: peak at -1 on 2 bands, phase slope spoiled -> slip still corrected",
+          al["verdict"] == "corrected" and al["delay"] == [0, 1] and "earliest" in al["method"]
+          and len(al["tried"]) == 2, f"{al['verdict']} via {al.get('method')}, {len(al['tried'])} bands")
+    bu.close_sdr(sdr)
+    sdr = open_radio()
+    answers = iter([(0, 0.02, 0.8, 0.8), (-1, 2.5, 0.6, 0.1), (-1, 2.9, 0.6, 0.1), (-1, 3.0, 0.6, 0.1),
+                    (-1, 3.0, 0.6, 0.1)])
+    uhd_radio.channel_lag = lambda a, b, fs, max_lag=2: next(answers)
+    try:
+        cfg, _ = quiet(bu.configure_rx, sdr, 10e6, 10e6, 1828e6, 40, 40)
+    finally:
+        uhd_radio.channel_lag = real_lag
+    check("... but a clean band saying 'aligned' vetoes the earliest-arrival rule",
+          cfg["channel_alignment"]["verdict"] != "corrected", cfg["channel_alignment"]["verdict"])
     bu.close_sdr(sdr)
     x = np.exp(2j * np.pi * np.random.default_rng(1).random(400_000))
     geo = np.fft.ifft(np.fft.fft(x) * np.exp(-2j * np.pi * np.fft.fftfreq(len(x)) * 0.3))
