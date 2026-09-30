@@ -1463,6 +1463,91 @@ def short_range_feasibility(prof, cancellation_db, *, fs=10e6, first_bin=1,
     return SkirtVerdict(go, headline, detail, worst_bin, margin)
 
 
+@dataclasses.dataclass
+class MeasuredSkirt:
+    """The illuminator's residual skirt measured IN the cancelled surveillance."""
+    loss_db: np.ndarray        # per delay bin: floor above the decorrelated floor, dB
+    clear_from: int | None     # first bin from which every bin loses <= clear_db
+    clear_db: float
+    fs: float
+    n_frames: int
+
+    @property
+    def go(self):
+        return self.clear_from is not None
+
+    def headline(self):
+        if self.go:
+            return (f"GO from delay bin {self.clear_from} "
+                    f"({self.clear_from * delay_bin_m(self.fs):.0f} m) outward")
+        return ("NO-GO: the residual skirt costs more than "
+                f"{self.clear_db:.0f} dB of sensitivity out to the edge of the window")
+
+    def table(self, bins=(1, 2, 3, 5, 8, 12, 16, 20, 25, 31)):
+        return "  ".join(f"{b}:{self.loss_db[b]:.1f}" for b in bins if b < len(self.loss_db))
+
+
+# Decorrelating shifts for the noise reference: NOT multiples of LTE's 0.5 ms
+# slot, 5 ms sync period, 10 ms frame or 66.7 us symbol, so no periodic
+# structure re-aligns. Three, averaged: one alone leaves the reference noisy.
+SKIRT_DECORRELATE_S = (12.345e-3, 23.456e-3, 34.567e-3)
+SKIRT_MIN_FRAMES = 5        # below this the per-bin statistic wanders ~+/-3 dB
+
+
+def skirt_loss_db(ref, surv_clean, fs, *, max_delay_samples=32, max_doppler_hz=400.0,
+                  notch_hz=45.0):
+    """One frame's per-delay-bin sensitivity loss to the residual skirt, dB.
+
+    The CAF of (ref, cancelled surveillance): per delay column, the median
+    level over Doppler outside the notch -- the floor a target competes with
+    under the per-range (CFAR) floor -- against the same with the surveillance
+    circularly shifted by SKIRT_DECORRELATE_S (averaged), which destroys every
+    coherent component and keeps the power and spectrum. Combine frames with
+    measured_skirt(); one frame alone wanders by up to ~3 dB per bin (noise-
+    only test, 1 M samples).
+    """
+    surv_clean = np.asarray(surv_clean)
+    n = len(surv_clean)
+    shifts = [int(round(s * fs)) % n for s in SKIRT_DECORRELATE_S]
+    guard = max(int(1e-3 * fs), 4 * max_delay_samples)     # a circular shift must stay far from 0
+    if any(min(sh, n - sh) < guard for sh in shifts):
+        raise ValueError("frame too short for the decorrelating shifts")
+    a = caf(ref, surv_clean, fs, max_delay_samples, max_doppler_hz)
+    keep = np.abs(a.doppler_hz) > notch_hz
+    la = np.median(a.magnitude[keep, :] ** 2, axis=0)
+    lb = np.mean([np.median(caf(ref, np.roll(surv_clean, sh), fs, max_delay_samples,
+                                    max_doppler_hz).magnitude[keep, :] ** 2, axis=0)
+                  for sh in shifts], axis=0)
+    return 10 * np.log10(la / np.maximum(lb, 1e-30))
+
+
+def measured_skirt(frame_losses, fs, *, first_bin=1, clear_db=3.0):
+    """How many dB of sensitivity the illuminator's leftover skirt costs a
+    target in each delay bin -- measured, not predicted.
+
+    short_range_feasibility() predicts from the REFERENCE's self-ambiguity
+    minus the achieved cancellation. That assumes the surveillance carries the
+    reference's full skirt. On 2026-09-30 it was wrong both ways: for a
+    shielded surveillance antenna (18 dB below the reference) it read "short
+    by 42-45 dB" where the measured loss is 7-24 dB; with both antennas at the
+    tower it read "GO from 510 m" where the skirt still costs 8-12 dB there.
+
+    frame_losses: skirt_loss_db() of several frames (median-combined). Clear
+    = every bin from clear_from to the window edge loses <= clear_db; a
+    noise-only surveillance stays within ~1.6 dB with >= SKIRT_MIN_FRAMES.
+    """
+    L = np.atleast_2d(np.asarray(frame_losses, dtype=float))
+    loss = np.median(L, axis=0)
+    bad = np.flatnonzero(loss[first_bin:] > clear_db)
+    if len(bad) == 0:
+        clear_from = first_bin
+    elif bad[-1] + first_bin + 1 < len(loss):
+        clear_from = int(bad[-1] + first_bin + 1)
+    else:
+        clear_from = None
+    return MeasuredSkirt(loss, clear_from, clear_db, fs, L.shape[0])
+
+
 def min_cit_for_speed_s(v_m_s, lo_hz, bins=3.0):
     """Coherent integration time needed to put `v_m_s` `bins` clear of DC.
 
@@ -2349,6 +2434,34 @@ def run_self_tests(verbose=True):
     ps = phase_stability(noise(1.0), noise(1.0), fs_ps, blk)
     _check("phase_stability: uncorrelated channels FAIL on wander",
            ps.residual_deg > 20.0 and not ps.verdict()[0], f"{ps.residual_deg:.1f} deg")
+
+    # --- measured residual skirt (the GO/NO-GO for shielded geometry) -----------
+    rng_sk = np.random.default_rng(3)
+    n_sk, fs_sk = 400_000, 10e6
+
+    def cn(n):
+        return (rng_sk.standard_normal(n) + 1j * rng_sk.standard_normal(n)) / np.sqrt(2)
+
+    ms = measured_skirt([skirt_loss_db(cn(n_sk), cn(n_sk), fs_sk) for _ in range(SKIRT_MIN_FRAMES)],
+                        fs_sk)
+    _check("measured_skirt: pure noise in the surveillance reads ~0 dB loss in every bin",
+           np.all(np.abs(ms.loss_db[1:]) < 2.5) and ms.clear_from == 1,
+           f"max |loss| {np.max(np.abs(ms.loss_db[1:])):.2f} dB over {ms.n_frames} frames")
+    # A direct path only competes with a moving target because the tower's
+    # power envelope fluctuates (2026-09-28: lines at 6, 31, 61, ~100 Hz),
+    # spreading its skirt out of the zero-Doppler notch. Model exactly that.
+    t_sk = np.arange(n_sk) / fs_sk
+    losses = []
+    for _ in range(SKIRT_MIN_FRAMES):
+        xs = cn(n_sk)
+        lp = np.fft.ifft(np.fft.fft(xs) * (np.abs(np.fft.fftfreq(n_sk)) < 0.2))   # a skirt
+        env = 1 + 0.5 * np.cos(2 * np.pi * 61 * t_sk) + 0.3 * np.cos(2 * np.pi * 100 * t_sk + 1.0)
+        il = lp * env
+        losses.append(skirt_loss_db(il, 30 * il + 3 * np.roll(il, 6) + cn(n_sk), fs_sk))
+    ms = measured_skirt(losses, fs_sk)
+    _check("measured_skirt: an uncancelled direct path costs sensitivity near it, less far out",
+           ms.loss_db[1] > 10 and ms.loss_db[1] > ms.loss_db[25] + 5,
+           f"bin1 {ms.loss_db[1]:.1f} dB, bin25 {ms.loss_db[25]:.1f} dB, clear from {ms.clear_from}")
 
     # --- multi-target chains -----------------------------------------------------
     rng_ch = np.random.default_rng(5)

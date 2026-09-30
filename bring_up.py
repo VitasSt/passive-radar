@@ -2412,7 +2412,7 @@ def cmd_analyze(args):
         _feas = dsp.short_range_feasibility(wide_prof, _canc0, fs=fs,
                                             last_bin=args.max_delay - 1)
         print()
-        print(f"  SHORT-RANGE GO/NO-GO: {_feas.headline}")
+        print(f"  SHORT-RANGE GO/NO-GO (predicted from the reference's skirt): {_feas.headline}")
         print(f"    {_feas.detail}")
         if not _feas.go:
             print("    A short-range target sits INSIDE the direct path's ambiguity skirt.")
@@ -2427,6 +2427,7 @@ def cmd_analyze(args):
           f"{'snr':>7}  track  kalman")
     rows = []
     cells_per_frame, cell_times, dop_res = [], [], None
+    skirt_losses = []
     verdict = None
     for i in range(n_frames):
         ch0, ch1, _ = dsp.load_capture(args.capture, max_samples=frame, offset=i * frame)
@@ -2462,6 +2463,14 @@ def cmd_analyze(args):
                   f"{'-':>7} {'-':>9} {'-':>7}  {'-':<5}  {kcol}")
         maxhold.push(fr.caf)
         history.push(t_i, fr.detection)
+        if args.short_range:
+            try:
+                skirt_losses.append(dsp.skirt_loss_db(
+                    ref, fr.cancellation.residual if fr.cancellation else surv, fs,
+                    max_delay_samples=args.max_delay, max_doppler_hz=args.max_doppler,
+                    notch_hz=dsp.SHORT_RANGE_MASK_KWARGS["zero_doppler_hz"]))
+            except ValueError:
+                pass                          # frame too short for the measurement
         cells = dsp.top_cells(fr.caf, fr.mask.mask, n=5, floor=args.floor)
         cells_per_frame.append(cells)
         cell_times.append(t_i)
@@ -2493,6 +2502,20 @@ def cmd_analyze(args):
 
     print(f"  Kalman: confirmed track in {kf_confirmed}/{n_frames} frames "
           "(an estimate through the frame peaks -- not a detection by itself)")
+
+    measured = None
+    if skirt_losses:
+        measured = dsp.measured_skirt(skirt_losses, fs)
+        print()
+        print(f"SHORT-RANGE GO/NO-GO (MEASURED in the cancelled surveillance, {measured.n_frames} "
+              f"frames): {measured.headline()}")
+        print(f"  sensitivity lost to the residual skirt, dB, by delay bin: {measured.table()}")
+        print("  (floor of each delay column vs the same with the surveillance decorrelated;")
+        print("  0 dB = the bin is noise-limited. This is the figure of merit for a shielded")
+        print("  surveillance antenna, where the prediction above assumes a skirt it lacks.)")
+        if measured.n_frames < dsp.SKIRT_MIN_FRAMES:
+            print(f"  NOTE: only {measured.n_frames} frame(s) -- the per-bin figure wanders by up to "
+                  "~3 dB; use more frames.")
 
     # Several targets at once: TBD and the Kalman filter follow ONE peak per
     # frame, which hops between cars on a busy road. The chains keep the top
@@ -2550,6 +2573,10 @@ def cmd_analyze(args):
             "track_confirmed": bool(verdict.confirmed) if verdict else False,
             "track_reason": verdict.reason if verdict else None,
             "chains": [c.to_dict() for c in chains],
+            "measured_skirt": ({"loss_db": [float(x) for x in measured.loss_db],
+                                "clear_from_bin": measured.clear_from,
+                                "clear_db": measured.clear_db, "frames": measured.n_frames}
+                               if measured else None),
         }, f, indent=2)
     print(f"Saved: {out}")
 
