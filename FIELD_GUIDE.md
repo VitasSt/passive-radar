@@ -70,6 +70,9 @@ TODAY'S RUN ORDER
 -----------------
 The question today: do the new antennas improve clutter cancellation?
 
+0. B210 only: both antennas aimed at the tower together, then in Terminal
+             bring_up.py coherence  -> must say VERDICT: PASS (the board's
+             phase check, still open from 2026-09-30). Then aim for the test.
 1. baseline  nothing moving. Note coherence and the "cancellation" line.
              Take 3 bursts (5 s each).
 2. GO/NO-GO  in Terminal (takes about a minute, no radio needed):
