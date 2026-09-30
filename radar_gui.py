@@ -3650,6 +3650,10 @@ def main():
     ap.add_argument("--max-delay", type=int, help="Live: max delay bins (30 m each)")
     ap.add_argument("--max-doppler", type=float, help="Live: Doppler half-span, Hz")
     ap.add_argument("--label", default="", help="Live: session label")
+    ap.add_argument("--long-range", action="store_true",
+                    help="Live: start in the long-range (aircraft) window instead of short "
+                         "range -- 300 delay bins, +/-2000 Hz, 8 ECA-B batches; "
+                         "--max-delay/--max-doppler still override")
     args = ap.parse_args()
     app = App()
     if args.uri:
@@ -3663,6 +3667,9 @@ def main():
     if args.live:
         tab = app.live_tab
         app.notebook.select(tab)
+        if args.long_range:
+            tab.short_range_var.set(False)
+            tab._on_short_range_toggle()
         if args.max_delay is not None:
             tab.param_vars["max_delay_samples"].set(str(args.max_delay))
         if args.max_doppler is not None:
