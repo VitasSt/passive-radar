@@ -1171,6 +1171,115 @@ def peak_detection(caf_res, mask_report, lo_hz, floor="range"):
 
 
 # =============================================================================
+# Multi-target chains -- persistent cells across consecutive frames
+# =============================================================================
+#
+# peak_detection keeps ONE cell per frame, and track-before-detect and the
+# Kalman filter follow it. With several cars on a road that single peak hops
+# between them, and TBD reports "peak jumps between unrelated bins". On the
+# 2026-09-30 road burst that holds four car-like tracks, analyze said NO
+# CONFIRMED TRACK. These keep the N strongest cells per frame and link them.
+
+@dataclasses.dataclass
+class Chain:
+    """One cell followed across consecutive frames."""
+    frames: list                # frame indices
+    times_s: list
+    cells: list                 # (delay_samples, doppler_hz, snr_db) per frame
+
+    def __len__(self):
+        return len(self.cells)
+
+    @property
+    def peak_snr_db(self):
+        return max(c[2] for c in self.cells)
+
+    def describe(self, fs):
+        d0, d1 = self.cells[0][0], self.cells[-1][0]
+        f = np.median([c[1] for c in self.cells])
+        return (f"t={self.times_s[0]:.2f}-{self.times_s[-1]:.2f} s x{len(self)}: delay {d0}->{d1} "
+                f"({d0 * delay_bin_m(fs):.0f}->{d1 * delay_bin_m(fs):.0f} m), "
+                f"{f:+.0f} Hz, peak {self.peak_snr_db:.1f} dB")
+
+    def to_dict(self):
+        return {"frames": list(self.frames), "times_s": [float(t) for t in self.times_s],
+                "cells": [[int(d), float(f), float(s)] for d, f, s in self.cells]}
+
+
+def top_cells(caf_res, mask, n=5, floor="range", guard=(2, 1)):
+    """The n strongest eligible cells, (delay, doppler_hz, snr_db), strongest
+    first. A (doppler, delay) guard window around each pick is excluded from
+    the next, so one target's spread does not fill the list."""
+    snr = snr_map_db(caf_res, mask, floor)
+    m = np.where(np.isfinite(snr), snr, -np.inf)
+    out = []
+    for _ in range(n):
+        k = int(np.argmax(m))
+        i, j = np.unravel_index(k, m.shape)
+        if not np.isfinite(m[i, j]):
+            break
+        out.append((int(caf_res.delay_samples[j]), float(caf_res.doppler_hz[i]), float(m[i, j])))
+        m[max(0, i - guard[0]):i + guard[0] + 1, max(0, j - guard[1]):j + guard[1] + 1] = -np.inf
+    return out
+
+
+def link_chains(rows, times_s, *, fs, lo_hz=None, min_len=4, delay_tol=1,
+                doppler_tol_hz=15.0, max_gap_factor=1.5):
+    """Chains of >= min_len consecutive frames through per-frame top cells.
+
+    A cell links to the strongest cell of the NEXT frame within doppler_tol_hz
+    and within delay_tol bins of where its own Doppler says it should be
+    (range rate -lambda*f_d over the frame interval; lo_hz=None: same bin).
+    Frames further apart than max_gap_factor x the median spacing are not
+    linked -- live recordings have gaps between their frames. Returns maximal
+    chains, longest first.
+
+    Why it discriminates: a car moves well under one 30 m bin per 100-200 ms
+    frame at a steady Doppler; noise cells land independently. On 2026-09-30
+    sky/plane bursts held 0 chains and road bursts at 7-10 dB cancellation 0,
+    while the two road bursts at >= 11 dB held 5 with car kinematics.
+    """
+    n = len(rows)
+    if n < min_len:
+        return []
+    t = np.asarray(times_s, dtype=float)
+    spacing = np.median(np.diff(t)) if n > 1 else 0.0
+    bin_m = delay_bin_m(fs)
+
+    def links(i, cell):
+        if t[i + 1] - t[i] > max_gap_factor * spacing:
+            return []
+        expect = cell[0]
+        if lo_hz:
+            expect += float(range_rate_for_doppler_m_s(cell[1], lo_hz)) * (t[i + 1] - t[i]) / bin_m
+        return [c for c in rows[i + 1] if abs(c[0] - expect) <= delay_tol + 0.5
+                and abs(c[1] - cell[1]) <= doppler_tol_hz]
+
+    chains = []
+    for i0 in range(n - min_len + 1):
+        for cell in rows[i0]:
+            frames, cells, i = [i0], [cell], i0
+            while i + 1 < n:
+                nxt = links(i, cells[-1])
+                if not nxt:
+                    break
+                cells.append(max(nxt, key=lambda c: c[2]))
+                i += 1
+                frames.append(i)
+            if len(cells) >= min_len:
+                chains.append(Chain(frames, [float(t[f]) for f in frames], cells))
+    chains.sort(key=lambda c: -len(c))
+    kept, used = [], set()
+    for c in chains:                       # drop chains that are tails of longer ones
+        key = set(zip(c.frames, c.cells))
+        if key <= used:
+            continue
+        kept.append(c)
+        used |= key
+    return kept
+
+
+# =============================================================================
 # Bistatic geometry helpers -- what this rig can actually resolve
 # =============================================================================
 
@@ -2240,6 +2349,38 @@ def run_self_tests(verbose=True):
     ps = phase_stability(noise(1.0), noise(1.0), fs_ps, blk)
     _check("phase_stability: uncorrelated channels FAIL on wander",
            ps.residual_deg > 20.0 and not ps.verdict()[0], f"{ps.residual_deg:.1f} deg")
+
+    # --- multi-target chains -----------------------------------------------------
+    rng_ch = np.random.default_rng(5)
+    fs_c, lo_c = 10e6, 1827.959e6
+    tt = np.arange(25) * 0.2
+    lam = C_M_S / lo_c
+
+    def noise_cells(k):
+        return [(int(rng_ch.integers(0, 32)), float(rng_ch.uniform(-400, 400)),
+                 float(rng_ch.uniform(10, 15))) for _ in range(k)]
+
+    def car(r0, rdot, t):
+        return (int(round((r0 + rdot * t) / delay_bin_m(fs_c))),
+                float(-rdot / lam + rng_ch.normal(0, 2)), float(rng_ch.uniform(15, 22)))
+
+    rows = [noise_cells(3) + [car(300.0, -15.0, x), car(600.0, 10.0, x)] for x in tt]
+    for r_ in rows:
+        rng_ch.shuffle(r_)
+    ch = link_chains(rows, tt, fs=fs_c, lo_hz=lo_c)
+    closing = [c for c in ch if np.median([x[1] for x in c.cells]) > 0]
+    receding = [c for c in ch if np.median([x[1] for x in c.cells]) < 0]
+    _check("link_chains follows two cars (closing and receding) through noise cells",
+           closing and receding and len(closing[0]) >= 22 and len(receding[0]) >= 22,
+           f"{[len(c) for c in ch]} frames; closing {closing[0].describe(fs_c) if closing else None}")
+    false = sum(len(link_chains([noise_cells(5) for _ in tt], tt, fs=fs_c, lo_hz=lo_c))
+                for _ in range(200))
+    _check("link_chains: 200 noise-only bursts give (almost) no chains", false <= 2, f"{false} chains")
+    tg = tt.copy()
+    tg[12:] += 2.0                                   # a gap, as between live frames
+    ch = link_chains(rows, tg, fs=fs_c, lo_hz=lo_c)
+    _check("link_chains does not bridge a time gap",
+           all(len(c) <= 13 for c in ch) and len(ch) >= 2, f"{[len(c) for c in ch]}")
 
     # --- channel roles -------------------------------------------------------
     r = ChannelRoles(ref_chan=1, surv_chan=0)
