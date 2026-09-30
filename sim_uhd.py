@@ -26,6 +26,8 @@ It is deliberately STRICTER than sim_board where the real hardware is:
     late commands, the SimRadio.fail_rx link errors test_live uses, and the
     board's per-open ONE-SAMPLE CHANNEL SLIP (STATE.slip: chan0 comes out one
     sample early for devices opened while it is set)
+  * the board's CROSSED GAIN CONTROLS (STATE.gain_swap, on by default like
+    the real board): set_rx_gain(g, 0) sets the gain of data chan1
 
 Usage:
     import sim_uhd
@@ -76,6 +78,7 @@ class State:
         self.overflows = []            # pending [good recvs to wait, samples to drop]
         self.ramp = False              # emit a sample-index ramp (contiguity tests)
         self.slip = 0                  # chan0 this many samples early, per open
+        self.gain_swap = True          # UHD gain chan c acts on data chan 1-c (measured)
         self.open_handles = 0
         self.opens = 0
         self.last_args = None
@@ -301,7 +304,8 @@ def _build(radio):
         def _sync(self):
             radio._sample_rate = float(self.rate[0])
             radio._rx_lo = int(round(self.freq[0]))
-            radio._g0, radio._g1 = float(self.gain[0]), float(self.gain[1])
+            g = (self.gain[1], self.gain[0]) if STATE.gain_swap else (self.gain[0], self.gain[1])
+            radio._g0, radio._g1 = float(g[0]), float(g[1])     # data chan0, chan1
 
         def samples(self, k):
             self._sync()

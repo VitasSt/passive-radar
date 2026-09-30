@@ -38,6 +38,15 @@ Facts this relies on, measured on the board (serial 30AA038, 2026-09-30):
     chan1 = front end B ("FE-RX1") = the port labelled RX1 (reference-
     disconnect test 2026-09-30: unplugging the antenna on RX1 dropped chan1
     by 33.6 dB, chan0 by 0.9 dB).
+  * GAIN CONTROLS ARE CROSSED WITH THE DATA CHANNELS on this board (field,
+    2026-09-30 evening, 10/10 opens): UHD's set_rx_gain(g, 0) moves the samples that
+    arrive as chan1, and set_rx_gain(g, 1) those of chan0 -- consistently,
+    independent of the slip below. The per-channel front-end CONTROL (gain,
+    AGC) is therefore mapped through CONTROL_CHANNEL, so rx_hardwaregain_chanN
+    / gain_control_mode_chanN always mean "the samples that come out as chanN",
+    as they do on the LibreSDR. Everything else is set identically on both
+    channels, so only these two needed mapping. A different B210 or FPGA
+    image must re-measure it (raise one gain, see which channel moves).
   * ONE-TICK CHANNEL SLIP. At some device opens (4 of 8 at a 10 MHz master
     clock, 2 of 8 at 20 MHz) chan0 comes out exactly ONE MASTER-CLOCK TICK
     EARLY relative to chan1, and stays that way until the next open --
@@ -82,6 +91,10 @@ RECV_CHUNK = 1 << 18               # samples per recv() call, per channel
 START_LEAD_S = 0.01                # timed start: 3 ms measured OK, 10 ms margin
 RECV_TIMEOUT_S = 0.5
 MAX_BURST_RETRIES = 8
+
+# Data channel -> the UHD channel index whose front-end control (gain, AGC)
+# acts on it. Crossed on this board; see the module docstring.
+CONTROL_CHANNEL = {0: 1, 1: 0}
 
 # Host-side USB receive buffering, added to the device args unless the URI
 # sets it. Measured 2026-09-30, 10 bursts per case at 10 MSPS x 2 ch: with
@@ -278,7 +291,8 @@ class UhdRadio:
         for ch, part in enumerate(text.split()[:2]):
             db, fe = part.split(":")
             paths[ch] = f"/mboards/0/dboards/{db}/rx_frontends/{fe}"
-        return paths
+        # Keyed by DATA channel: the front end that controls it.
+        return {data: paths[CONTROL_CHANNEL[data]] for data in paths}
 
     @_releases_on_error
     def describe(self):
@@ -375,13 +389,14 @@ class UhdRadio:
                 self._dev().set_rx_freq(req, ch)
 
     def _get_gain(self, ch):
+        """Gain of the path whose samples arrive as data channel ch."""
         with self._lock:
-            return float(self._dev().get_rx_gain(ch))
+            return float(self._dev().get_rx_gain(CONTROL_CHANNEL[ch]))
 
     @_releases_on_error
     def _set_gain(self, ch, v):
         with self._lock:
-            self._dev().set_rx_gain(float(v), ch)
+            self._dev().set_rx_gain(float(v), CONTROL_CHANNEL[ch])
 
     rx_hardwaregain_chan0 = property(lambda self: self._get_gain(0),
                                      lambda self, v: self._set_gain(0, v))
@@ -406,10 +421,11 @@ class UhdRadio:
     def _set_gain_mode(self, ch, mode):
         with self._lock:
             dev = self._dev()
+            uch = CONTROL_CHANNEL[ch]
             if mode == "manual":
-                dev.set_rx_agc(False, ch)
+                dev.set_rx_agc(False, uch)
                 return
-            dev.set_rx_agc(True, ch)
+            dev.set_rx_agc(True, uch)
             mode_path = self._fe[ch] + "/gain/agc/mode/value"
             tree = dev.get_tree()
             if tree.exists(mode_path):

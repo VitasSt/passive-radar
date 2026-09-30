@@ -139,6 +139,8 @@ def unit_checks():
           cfg["gain_control_mode_chan0"] == "manual" and cfg["gain_control_mode_chan1"] == "manual")
     check("both channels on the RX2 port", dev.antenna == {0: "RX2", 1: "RX2"})
     check("configure_rx reports the board", cfg["backend"] == "uhd" and "B210" in text)
+    check("gain controls are crossed like the board: data chan0's gain is UHD channel 1's",
+          dev.gain == {0: 18.0, 1: 40.0} and sdr.rx_hardwaregain_chan0 == 40.0)
     check("an aligned open is measured and reported as aligned",
           cfg["channel_alignment"]["verdict"] == "aligned" and "channel alignment aligned" in text,
           str(cfg["channel_alignment"]["measured"]))
@@ -174,6 +176,15 @@ def unit_checks():
     check("sc16_to_counts rounds and clips to the ADC range",
           list(uhd_radio.sc16_to_counts(x)) == [2047, 2047, -2048, 1, 1, 0, 0, -1])
     radio = sim_uhd._radio_for_test
+    sdr.rx_hardwaregain_chan0, sdr.rx_hardwaregain_chan1 = 20, 20
+    a0, a1 = bu.capture_samples(sdr, 200_000)
+    sdr.rx_hardwaregain_chan0 = 30
+    b0, b1 = bu.capture_samples(sdr, 200_000)
+    lvl = lambda c: 20 * np.log10(np.sqrt(np.mean(np.abs(c) ** 2)))
+    check("raising rx_hardwaregain_chan0 moves data chan0 (+10 dB), not chan1",
+          abs(lvl(b0) - lvl(a0) - 10) < 0.5 and abs(lvl(b1) - lvl(a1)) < 0.5,
+          f"chan0 {lvl(b0) - lvl(a0):+.1f} dB, chan1 {lvl(b1) - lvl(a1):+.1f} dB")
+    sdr.rx_hardwaregain_chan0 = 40
     sdr.rx_hardwaregain_chan1 = 18
     ch0, ch1 = bu.capture_samples(sdr, 65536)
     rms_uhd = float(np.sqrt(np.mean(np.abs(ch1) ** 2)))
