@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-radar_gui.py -- all-in-one GUI for LibreSDR (AD9361 2x2) passive coherent
-radar bring-up, diagnostics, and a live demo view.
+radar_gui.py -- all-in-one GUI for LibreSDR / B210 Kintex-7 (AD9361 2x2)
+passive coherent radar bring-up, diagnostics, and a live demo view.
 
 Run:
     python3 radar_gui.py
@@ -10,7 +10,9 @@ Tabs: Guide | Calibration | Configure | Diagnostics | Live Radar
 
 This reuses the verified hardware layer from bring_up.py (dylib bootstrap,
 open_sdr, configure_rx, capture_samples, constants) so the GUI and the CLI
-tool share one source of truth for how the board is talked to. Everything
+tool share one source of truth for how the board is talked to. Which board is
+the URI's business: `ip:` = LibreSDR, `uhd:` = B210 (the Configure tab's
+board selector sets it); nothing in this file depends on which. Everything
 in THIS file that's new is: the Tkinter/matplotlib UI, and the live-radar
 signal processing (Doppler waterfall + a first-pass cross-ambiguity
 range-Doppler map) needed to show a drone flyby to an audience.
@@ -97,6 +99,8 @@ class SharedConfig:
         for key in ("lo", "gain0", "gain1", "sample_rate", "rf_bandwidth"):
             if key in session:
                 setattr(self, key, float(session[key]))
+        if session.get("uri"):
+            self.uri = str(session["uri"])
         if "channel_roles" in session:
             self.roles = dsp.ChannelRoles.from_dict(session["channel_roles"])
         return session
@@ -472,16 +476,27 @@ class ConfigTab(ttk.Frame):
             self.vars[key] = v
             self.row_labels[key] = lab
 
-        row(0, "uri", "IIO URI:", cfg.uri, width=28)
-        row(1, "sample_rate", "Sample rate (Hz):", cfg.sample_rate)
-        row(2, "rf_bandwidth", "RF bandwidth (Hz):", cfg.rf_bandwidth)
-        row(3, "lo", "LO (Hz):", cfg.lo)
-        row(4, "gain0", f"chan0 gain, {cfg.roles.label(0)} (dB):", cfg.gain0)
-        row(5, "gain1", f"chan1 gain, {cfg.roles.label(1)} (dB):", cfg.gain1)
-        row(6, "buffer_size", "Buffer size (power of 2):", cfg.buffer_size)
+        # Board selector: picks the URI, which picks the backend. The URI
+        # stays editable (a specific serial=, another IP, an fpga= path).
+        ttk.Label(form, text="Board:").grid(row=0, column=0, sticky="w", pady=3)
+        self.board_var = tk.StringVar(value=self._board_for(cfg.uri))
+        board_box = ttk.Combobox(form, textvariable=self.board_var, state="readonly", width=30,
+                                 values=list(bu.BOARDS) + ["Custom URI"])
+        board_box.grid(row=0, column=1, sticky="w", pady=3)
+        board_box.bind("<<ComboboxSelected>>", self._on_board)
+        row(1, "uri", "Radio URI:", cfg.uri, width=36)
+        row(2, "sample_rate", "Sample rate (Hz):", cfg.sample_rate)
+        row(3, "rf_bandwidth", "RF bandwidth (Hz):", cfg.rf_bandwidth)
+        row(4, "lo", "LO (Hz):", cfg.lo)
+        row(5, "gain0", f"chan0 gain, {cfg.roles.label(0)} (dB):", cfg.gain0)
+        row(6, "gain1", f"chan1 gain, {cfg.roles.label(1)} (dB):", cfg.gain1)
+        row(7, "buffer_size", "Buffer size (power of 2):", cfg.buffer_size)
 
         ttk.Label(form, text="All frequency fields are Hz -- e.g. 1827.959 MHz = 1827.959e6",
-                  foreground="#555").grid(row=7, column=0, columnspan=2, sticky="w", pady=(6, 0))
+                  foreground="#555").grid(row=8, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Label(form, text="Gains and channel roles do not transfer between boards: after "
+                             "switching, run the Calibration wizard.",
+                  foreground="#555").grid(row=9, column=0, columnspan=2, sticky="w")
 
         btn = ttk.Button(self, text="Apply && Test Connection", command=self.on_apply)
         btn.pack(pady=8)
@@ -494,6 +509,18 @@ class ConfigTab(ttk.Frame):
         self.log = scrolledtext.ScrolledText(self, height=16, font=("Menlo", 11))
         self.log.pack(fill="both", expand=True, padx=12, pady=(0, 12))
         self.log.configure(state="disabled")
+
+    @staticmethod
+    def _board_for(uri):
+        for name, preset in bu.BOARDS.items():
+            if bu.board_backend(uri) == bu.board_backend(preset):
+                return name
+        return "Custom URI"
+
+    def _on_board(self, _event=None):
+        preset = bu.BOARDS.get(self.board_var.get())
+        if preset and bu.board_backend(self.vars["uri"].get()) != bu.board_backend(preset):
+            self.vars["uri"].set(preset)
 
     def relabel_gain_rows(self):
         """Re-label the gain rows after calibration establishes the roles."""
@@ -535,9 +562,11 @@ class ConfigTab(ttk.Frame):
 
         def task():
             sdr = bu.open_sdr(cfg.uri, cfg.buffer_size)
-            applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, cfg.lo,
-                                      cfg.gain0, cfg.gain1, roles=cfg.roles)
-            del sdr
+            try:
+                applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, cfg.lo,
+                                          cfg.gain0, cfg.gain1, roles=cfg.roles)
+            finally:
+                bu.close_sdr(sdr)
             return applied
 
         def on_success(applied):
@@ -546,6 +575,15 @@ class ConfigTab(ttk.Frame):
             self.status_var.set("Connected -- configuration applied and verified.")
             self.status_label.configure(foreground="#0a7a2f")
             lines = [f"{k:28s} = {v}" for k, v in applied.items()]
+            # The board goes into session.json, so the CLI follows it.
+            session = bu.load_session(cfg.outdir)
+            backend = bu.board_backend(cfg.uri)
+            if (any(k in session for k in ("gain0", "gain1", "channel_roles"))
+                    and bu.session_board(session) != backend):
+                lines += ["", f"NOTE: the saved gains and channel roles were measured on the "
+                              f"{bu.board_name(bu.session_board(session))}. Run the Calibration "
+                              f"wizard for the {bu.board_name(backend)} before trusting results."]
+            bu.save_session(cfg.outdir, {"uri": cfg.uri})
             self._write_log("\n".join(lines))
 
         def on_error(e):
@@ -679,17 +717,16 @@ class SweepPanel(DiagPanelBase):
         )
 
     def compute(self, cfg, p):
-        sdr = bu.open_sdr(cfg.uri, cfg.buffer_size)
-        applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, p["lo_start"],
-                                  cfg.gain0, cfg.gain1, roles=cfg.roles)
-        fs = applied["sample_rate_hz"]
-        # Shared with the CLI and the calibration wizard -- see bu.sweep_band.
-        freqs, powers, candidates, noise_floor = bu.sweep_band(
-            sdr, fs, p["lo_start"], p["lo_stop"], p["step"], p["n_samples"],
-            threshold_db=p["threshold_db"], min_width_mhz=p["min_width_mhz"],
-            channel=p["channel"],
-        )
-        del sdr
+        with bu.opened_sdr(cfg.uri, cfg.buffer_size) as sdr:
+            applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, p["lo_start"],
+                                      cfg.gain0, cfg.gain1, roles=cfg.roles)
+            fs = applied["sample_rate_hz"]
+            # Shared with the CLI and the calibration wizard -- see bu.sweep_band.
+            freqs, powers, candidates, noise_floor = bu.sweep_band(
+                sdr, fs, p["lo_start"], p["lo_stop"], p["step"], p["n_samples"],
+                threshold_db=p["threshold_db"], min_width_mhz=p["min_width_mhz"],
+                channel=p["channel"],
+            )
         thresh = noise_floor + p["threshold_db"]
 
         self.fig.clear()
@@ -738,11 +775,10 @@ class GainsPanel(DiagPanelBase):
         return dict(lo=parse_hz(self.param_vars["lo"].get(), "lo"))
 
     def compute(self, cfg, p):
-        sdr = bu.open_sdr(cfg.uri, cfg.buffer_size)
-        applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, p["lo"],
-                                  cfg.gain0, cfg.gain1, roles=cfg.roles)
-        ch0, ch1 = bu.capture_samples(sdr, cfg.buffer_size)
-        del sdr
+        with bu.opened_sdr(cfg.uri, cfg.buffer_size) as sdr:
+            applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, p["lo"],
+                                      cfg.gain0, cfg.gain1, roles=cfg.roles)
+            ch0, ch1 = bu.capture_samples(sdr, cfg.buffer_size)
         roles = cfg.roles
 
         def stats(chan, requested_gain_db):
@@ -833,11 +869,10 @@ class MappingPanel(DiagPanelBase):
                     pass
 
     def compute(self, cfg, p):
-        sdr = bu.open_sdr(cfg.uri, cfg.buffer_size)
-        applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, p["lo"],
-                                  cfg.gain0, cfg.gain1, roles=cfg.roles)
-        ch0, ch1 = bu.capture_samples(sdr, cfg.buffer_size)
-        del sdr
+        with bu.opened_sdr(cfg.uri, cfg.buffer_size) as sdr:
+            applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, p["lo"],
+                                      cfg.gain0, cfg.gain1, roles=cfg.roles)
+            ch0, ch1 = bu.capture_samples(sdr, cfg.buffer_size)
 
         rms0 = float(np.sqrt(np.mean(ch0.real ** 2 + ch0.imag ** 2)))
         rms1 = float(np.sqrt(np.mean(ch1.real ** 2 + ch1.imag ** 2)))
@@ -900,13 +935,12 @@ class CoherencePanel(DiagPanelBase):
         )
 
     def compute(self, cfg, p):
-        sdr = bu.open_sdr(cfg.uri, cfg.buffer_size)
-        applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, p["lo"],
-                                  cfg.gain0, cfg.gain1, roles=cfg.roles)
-        fs = applied["sample_rate_hz"]
-        n_samples = int(round(p["duration"] * fs))
-        ch0, ch1 = bu.capture_samples(sdr, n_samples)
-        del sdr
+        with bu.opened_sdr(cfg.uri, cfg.buffer_size) as sdr:
+            applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, p["lo"],
+                                      cfg.gain0, cfg.gain1, roles=cfg.roles)
+            fs = applied["sample_rate_hz"]
+            n_samples = int(round(p["duration"] * fs))
+            ch0, ch1 = bu.capture_samples(sdr, n_samples)
 
         n_xc = min(200000, len(ch0))
         a, b = ch0[:n_xc], ch1[:n_xc]
@@ -1166,6 +1200,8 @@ class CalibrationWorker(threading.Thread):
             self.log(f"\nFAILED: {type(e).__name__}: {e}")
             self._emit("failed", error=str(e))
         finally:
+            if self.sdr is not None:
+                bu.close_sdr(self.sdr)      # UHD: frees the USB device for the next tab
             self.sdr = None
             self._emit("finished")
 
@@ -1186,7 +1222,8 @@ class CalibrationWorker(threading.Thread):
         self.step("connect", "running")
         self.ask(
             "Before we begin, check all of this:\n\n"
-            "   1.  Board powered on, Ethernet cable to the laptop.\n"
+            "   1.  Board powered on and cabled to the laptop (Ethernet for\n"
+            "        the LibreSDR, USB 3 for the B210).\n"
             "   2.  BOTH antennas connected, and finger-tight.\n"
             "        A loose SMA reads as 'weak signal', not as an error,\n"
             "        and will waste your time two steps from now.\n"
@@ -1201,6 +1238,12 @@ class CalibrationWorker(threading.Thread):
                                   roles=self.cfg.roles)
         self.results["sample_rate_hz"] = applied["sample_rate_hz"]
         self.results["rf_bandwidth_hz"] = applied["rf_bandwidth_hz"]
+        al = applied.get("channel_alignment")
+        if al:
+            self.log(f"B210 channel alignment: {al['verdict']}"
+                     + (" (one-sample slip corrected)" if al["verdict"] == "corrected" else "")
+                     + (" -- could not be measured; keep both antennas on the tower"
+                        if al["verdict"] == "unverified" else ""))
         self.log(f"Connected. {applied['sample_rate_hz']/1e6:.3f} MSPS, "
                  f"both channels in manual gain mode.")
         self.step("connect", "done", f"{applied['sample_rate_hz']/1e6:.2f} MSPS")
@@ -1957,6 +2000,21 @@ class LiveStreamWorker(threading.Thread):
         except OSError:
             return float("inf")
 
+    def _report_alignment(self, applied):
+        """B210: log this open's channel-slip verdict, and warn on screen when
+        it could not be measured (a slipped, uncorrected open puts the direct
+        path at negative delay)."""
+        al = applied.get("channel_alignment")
+        if not al:
+            return
+        m = al["measured"]
+        self.session.mark(f"channel alignment: {al['verdict']} (slip {al['slip_samples']}, "
+                          f"{m['lo_hz'] / 1e6:.1f} MHz, |rho| {m['rho_peak']:.2f})", kind="system")
+        if al["verdict"] == "unverified":
+            self._status("warning", "WARNING: B210 channel alignment UNVERIFIED -- too little common "
+                                  "signal to check the one-sample slip. Aim both antennas at the "
+                                  "tower and Stop/Start before taking data.")
+
     # -- frame sources ------------------------------------------------------
     def _setup_queue(self, sdr, fs):
         """Size libiio's kernel queue for this frame length (see
@@ -1965,6 +2023,14 @@ class LiveStreamWorker(threading.Thread):
         if the board refuses a deeper queue, frames fall back to the 4-buffer
         flush and long ones get flagged as gap risks."""
         n = self.params["frame_len"]
+        if bu.is_uhd(sdr):
+            # B210: every frame is one timed burst -- no queue, nothing stale,
+            # and gaps are counted by UHD rather than estimated from read time.
+            self.queue_mode, self.kbufs, self.queue_s = "burst", self.FLUSH_BUFFERS, n / fs
+            if self.session is not None:
+                self.session.mark(f"radio: B210, one timed {n / fs * 1e3:.0f} ms burst per frame "
+                                  "(no queue; UHD overflows flag gaps)", kind="system")
+            return
         buf = int(getattr(sdr, "rx_buffer_size", self.cfg.buffer_size))
         want = bu.live_kernel_buffers(n, buf, fs)
         self.queue_mode, self.kbufs = "flush", self.FLUSH_BUFFERS
@@ -1999,6 +2065,10 @@ class LiveStreamWorker(threading.Thread):
             lag = t_read - n / fs
             info = {"read_msps": round(n / t_read / 1e6, 2),
                     "gap_risk": bool(lag > 0.9 * self.queue_s)}
+            measured = bu.rx_gap_report(sdr)
+            if measured is not None:          # B210: counted, not estimated
+                info.update(measured)
+                info["gap_risk"] = bool(measured["overflows"] or measured["dropped_samples"])
             yield ch0, ch1, t_start + 0.5 * n / fs, info
 
     def _replay_frames(self):
@@ -2042,6 +2112,7 @@ class LiveStreamWorker(threading.Thread):
             return None, None
         self.session.mark("reconnected", kind="system")
         self._status("configured", applied)
+        self._report_alignment(applied)
         self._setup_queue(sdr, applied["sample_rate_hz"])
         return sdr, _Prefetcher(self._radio_frames(sdr, applied, cfg.roles), self.stop_event)
 
@@ -2070,6 +2141,7 @@ class LiveStreamWorker(threading.Thread):
             "rx_hardwaregain_chan1_db": applied["rx_hardwaregain_chan1_db"],
             "duration_s": seconds,
             "channel_roles": roles.to_dict(),
+            "channel_alignment": applied.get("channel_alignment"),
             "live_session": os.path.basename(self.session.dir),
         }
         bu.flush_rx(sdr, self.FLUSH_BUFFERS)
@@ -2097,7 +2169,12 @@ class LiveStreamWorker(threading.Thread):
         self.session.mark(f"burst end: {written / fs:.1f} s, {msps:.2f} MSPS effective",
                           kind="burst", path=outdir, samples=written)
         warn = ""
-        if written and msps < 0.98 * fs / 1e6:
+        if bu.is_uhd(sdr):
+            st = sdr.stream_stats
+            if st.get("overflows"):
+                warn = (f"  WARNING: {st['overflows']} UHD overflow(s), {st['dropped_samples']:,} "
+                        "samples dropped -- analyse only the gap-free prefix.")
+        elif written and msps < 0.98 * fs / 1e6:
             warn = (f"  WARNING: {msps:.2f} MSPS effective, below {fs / 1e6:.2f} -- "
                     "the link may have dropped samples.")
         self._status("burst_done", f"Burst saved: {outdir} ({written / fs:.1f} s){warn}")
@@ -2126,12 +2203,13 @@ class LiveStreamWorker(threading.Thread):
                 base, applied, p, roles, label=p.get("label") or None,
                 source="replay" if self.replay is not None else "radio")
         except SystemExit:
-            # require_hardware() exits the process on a missing pyadi-iio; in a
+            # require_hardware() exits the process on a missing driver; in a
             # worker thread that would just end the thread and leave the tab
             # sitting on "Starting..." forever.
-            self._status("error", f"pyadi-iio / libiio cannot be imported by {sys.executable}.\n\n"
+            driver = ("UHD" if bu.board_backend(cfg.uri) == "uhd" else "pyadi-iio / libiio")
+            self._status("error", f"{driver} cannot be imported by {sys.executable}.\n\n"
                                   "Launch the GUI with ./field_day.command, which uses the conda "
-                                  "interpreter that has them. (Replay works in any Python.)")
+                                  "interpreter that has the drivers. (Replay works in any Python.)")
             return
         except Exception as e:  # noqa: BLE001
             self._status("error", str(e))
@@ -2140,6 +2218,7 @@ class LiveStreamWorker(threading.Thread):
         lo_hz = applied["lo_hz"]
         self._status("configured", applied)
         self._status("session", self.session)
+        self._report_alignment(applied)
         if frames is None:
             self._setup_queue(sdr, fs)
             frames = _Prefetcher(self._radio_frames(sdr, applied, roles), self.stop_event)
@@ -2170,7 +2249,8 @@ class LiveStreamWorker(threading.Thread):
                     if self.replay is not None or fails > self.MAX_RECONNECTS:
                         self._status("error", f"capture failed: {e}")
                         break
-                    del sdr
+                    if sdr is not None:
+                        bu.close_sdr(sdr)   # UHD refuses a second handle on the board
                     sdr, frames = self._reconnect(e, fails)
                     if frames is None:
                         # A generator that raised is finished, and next() on it
@@ -2262,6 +2342,7 @@ class LiveStreamWorker(threading.Thread):
                     "iq_file": iq_file,
                     "gap_risk": info.get("gap_risk", False),
                     "read_msps": info.get("read_msps"),
+                    "overflows": info.get("overflows"),
                     "proc_ms": round((time.time() - t_proc) * 1e3, 1),
                 }
                 self.session.log_frame(rec)
@@ -2286,7 +2367,7 @@ class LiveStreamWorker(threading.Thread):
         finally:
             out = self.session.close(maxhold)
             if sdr is not None:
-                del sdr
+                bu.close_sdr(sdr)           # waits for a read in flight, then frees the board
             self._status("stopped", out)
 
 
@@ -3370,6 +3451,8 @@ class LiveRadarTab(ttk.Frame):
                 elif kind == "burst_done":
                     self.session_var.set(payload)
                     self._set_session_buttons(True)
+                elif kind == "warning":         # persistent: not overwritten by frames/s
+                    self.session_var.set(payload)
                 elif kind == "disk_low":
                     self.record_var.set(False)
                     self.session_var.set(f"RAW I/Q RECORDING STOPPED: only {payload / 1e9:.1f} GB "
@@ -3524,6 +3607,7 @@ class App(tk.Tk):
             "lo": cfg.lo, "gain0": cfg.gain0, "gain1": cfg.gain1,
             "sample_rate": cfg.sample_rate, "rf_bandwidth": cfg.rf_bandwidth,
             "channel_roles": cfg.roles.to_dict(),
+            "uri": cfg.uri, "board": bu.board_backend(cfg.uri),
             "calibrated": datetime.datetime.now().isoformat(),
         }
         for key in ("operating_coherence", "best_coherence", "calibration_coherence",
@@ -3542,6 +3626,7 @@ class App(tk.Tk):
             var = self.config_tab.vars.get(key)
             if var is not None:
                 var.set(str(value))
+        self.config_tab.board_var.set(self.config_tab._board_for(cfg.uri))
         self.config_tab.relabel_gain_rows()
         for panel in self.diagnostics_tab.panels:
             var = panel.param_vars.get("lo")
@@ -3557,7 +3642,9 @@ class App(tk.Tk):
 
 def main():
     import argparse
-    ap = argparse.ArgumentParser(description="LibreSDR passive radar GUI")
+    ap = argparse.ArgumentParser(description="LibreSDR / B210 passive radar GUI")
+    ap.add_argument("--uri", help="radio URI for this run: ip:192.168.3.1 (LibreSDR) or "
+                                  "uhd:type=b200 (B210 Kintex-7). Default: session.json's board")
     ap.add_argument("--live", action="store_true",
                     help="open the Live Radar tab and start streaming immediately")
     ap.add_argument("--max-delay", type=int, help="Live: max delay bins (30 m each)")
@@ -3565,6 +3652,9 @@ def main():
     ap.add_argument("--label", default="", help="Live: session label")
     args = ap.parse_args()
     app = App()
+    if args.uri:
+        app.cfg.uri = args.uri
+        app.refresh_from_config()
     # A SIGTERM (pkill, logout, a script closing the GUI) shuts down like the
     # window's close button, so the live session is closed and its sidecar
     # written -- instead of dying mid-session with the last seconds unlisted.

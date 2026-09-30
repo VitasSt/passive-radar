@@ -1,4 +1,4 @@
-# Field test checklist -- LibreSDR passive radar
+# Field test checklist -- LibreSDR / B210 Kintex-7 passive radar
 
 The files that matter:
 
@@ -21,9 +21,14 @@ The files that matter:
   per-frame log, your event marks) and the replay of it. Hardware-free.
 - `test_live.py` -- drives the Live Radar tab against the simulator with a
   simulated car: tracking, recording, burst capture, replay.
+- `uhd_radio.py` -- the B210 Kintex-7 backend: the LibreSDR driver's
+  attribute surface over Ettus UHD, so every mode and tab runs on either
+  board. Picked by the URI (`uhd:...`); see "Using the B210 Kintex-7" below.
+- `sim_uhd.py` / `test_uhd_backend.py` -- a fake `uhd` module and the B210
+  backend's test: adapter, CLI modes, and both GUI suites on this backend.
 - `field_day.command` -- double-click launcher: runs `doctor`, then the GUI
-  with the conda interpreter (the only one that can talk to the board),
-  keeping the Mac awake.
+  with the conda interpreter that has the drivers (env `gr`: both boards;
+  base: LibreSDR only), keeping the Mac awake.
 - `FIELD_GUIDE.md` -- **the one-page usage guide.** Also shown first in the
   GUI's Guide tab. Start there on a field day.
 
@@ -245,6 +250,66 @@ The live path runs against the simulator only. It discards 4 libiio buffers
 before each live frame so no frame straddles stale and fresh data. That is
 reasoned from libiio's default buffer count and harmless if unneeded, but it
 hasn't been observed on hardware. Note the frames/s the status line reports.
+
+---
+
+## Using the B210 Kintex-7 (added 2026-09-30)
+
+A second board: an OpenSourceSDRLab USRP B210 with a Kintex-7 FPGA -- the
+same AD9361 2x2 receiver, over USB 3 through Ettus UHD. Every CLI mode and
+GUI tab works on it; the only difference is the URI:
+
+| board | URI | interpreter |
+|---|---|---|
+| LibreSDR | `ip:192.168.3.1` (default) | conda `gr` or base |
+| B210 Kintex-7 | `uhd:type=b200` (or `uhd:serial=30AA038`) | conda `gr` |
+
+```bash
+PY=/opt/homebrew/Caskroom/miniforge/base/envs/gr/bin/python3
+$PY bring_up.py --uri uhd:type=b200 doctor      # UHD, Kintex image, USB 3
+$PY bring_up.py --uri uhd:type=b200 gains       # later modes follow session.json
+$PY radar_gui.py --uri uhd:type=b200 --live --label road
+```
+
+In the GUI: Configure tab -> **Board** -> B210 Kintex-7 -> Apply & Test.
+The chosen board is saved in `captures/session.json`, and the CLI and
+`field_day.command` follow it.
+
+**Calibrate the B210 as a new board.** Gains do not transfer (UHD gain runs
+0-76 dB in 1 dB steps, a different scale from the LibreSDR's). The tools warn
+loudly when session.json's gains/roles were measured on the other board.
+
+**Antenna ports:** reference on the port labelled **RX1**, surveillance on
+**RX2** (measured 2026-09-30: RX2 = chan0, RX1 = chan1 -- the same roles as
+the LibreSDR). Not the TX/RX ports.
+
+**Channel alignment.** On roughly half of all opens the B210 starts chan0
+one sample early (a board quirk, measured). Every radio mode checks this
+right after configuring and corrects it; watch for the line
+`channel alignment aligned` or `... ONE-SAMPLE SLIP this open -- corrected`.
+If it says **UNVERIFIED**, the two antennas shared too little signal to
+measure it: aim both at the tower for a moment and restart, before taking
+data. The result is fixed until the board is reopened, and it is recorded in
+every capture sidecar and live session.
+
+What is different underneath, all measured on the board:
+
+- **Gap-free by construction.** Each live frame is one timed burst of
+  exactly N samples on both channels -- no queue, no stale data, no flush.
+  `capture` and bursts are one continuous stream. Gaps are **counted** by
+  UHD (overflows, and samples lost from the packet time stamps) instead of
+  estimated from the read rate; `livecheck` reports them per preset.
+- `livecheck` on this Mac, 2026-09-30: 50/100/200/400 ms all **0 overflows
+  in 15 frames**. A 5 s `capture` wrote 50 M samples with 0 overflows, and
+  the live tab ran at 200 ms, 3.4 frames/s, 0 gap frames.
+- Up to 20 MSPS is accepted (0 overruns measured with benchmark_rate);
+  10 MSPS stays the default.
+- The **vendor Kintex FPGA image** is added to the URI automatically. The
+  stock `usrp_b210_fpga.bin` is rejected by this board ("fx3 is in state 5";
+  unplug and replug USB to clear it), so the tools refuse to open the board
+  rather than fall back to it when the vendor image is missing.
+- Only one program can hold the board: close `uhd_fft`, GNU Radio, and
+  any other GUI/CLI session first.
 
 ---
 
@@ -638,10 +703,12 @@ Everything here runs on a plain laptop Python with numpy+scipy -- no conda,
 no radio:
 
 ```bash
-python3 pcr_dsp.py           # 42 DSP known-answer tests, ~0.3 s
+python3 pcr_dsp.py           # DSP known-answer tests, ~1 s
 python3 sim_board.py         # simulated-radio self-check
 python3 test_calibration.py  # the whole GUI wizard against the simulator
-python3 -m pyflakes *.py
+python3 test_live.py         # the Live Radar tab with a simulated car
+python3 test_uhd_backend.py  # the B210 backend: adapter, CLI, both GUI suites
+python3 -m py_compile *.py
 ```
 
 Run all of them after touching the DSP or the GUI. Then re-check against the

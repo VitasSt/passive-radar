@@ -21,6 +21,7 @@ exists because the first of those wrote 1600 lines of log before anyone
 noticed.
 """
 
+import os
 import sys
 import time
 import tempfile
@@ -31,7 +32,15 @@ import bring_up as bu
 import pcr_dsp as dsp
 import sim_board
 
-RADIO = sim_board.install()
+# PCR_TEST_BACKEND=uhd runs the same test through the B210 backend: the real
+# open_sdr -> uhd_radio.UhdRadio path over sim_uhd's fake `uhd` module
+# (test_uhd_backend.py does this). Default: sim_board, as before.
+if os.environ.get("PCR_TEST_BACKEND") == "uhd":
+    import sim_uhd as SIM
+    URI = SIM.SIM_URI
+else:
+    SIM, URI = sim_board, None
+RADIO = SIM.install()
 
 import radar_gui as gui   # noqa: E402 -- must follow install(); it reads bu at import
 
@@ -41,6 +50,8 @@ def main():
     app = gui.App()
     app.withdraw()
     app.cfg.outdir = outdir
+    if URI:
+        app.cfg.uri = URI
     app.cfg.roles = dsp.LEGACY_ROLES        # WRONG on purpose; must be corrected
     app.cfg.gain1 = 55.0                    # high enough to clip; must be tuned down
     print(f"start:  roles {app.cfg.roles.describe()}")
@@ -128,7 +139,7 @@ def main():
 
     print("\nRESULT:", "PASS" if ok else "FAIL")
     app.destroy()
-    sim_board.uninstall()
+    SIM.uninstall()
     return 0 if ok else 1
 
 

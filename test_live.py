@@ -30,7 +30,15 @@ import bring_up as bu
 import pcr_dsp as dsp
 import sim_board
 
-RADIO = sim_board.install()
+# PCR_TEST_BACKEND=uhd runs the same test through the B210 backend: the real
+# open_sdr -> uhd_radio.UhdRadio path over sim_uhd's fake `uhd` module
+# (test_uhd_backend.py does this). Default: sim_board, as before.
+if os.environ.get("PCR_TEST_BACKEND") == "uhd":
+    import sim_uhd as SIM
+    URI = SIM.SIM_URI
+else:
+    SIM, URI = sim_board, None
+RADIO = SIM.install()
 RADIO.surv_noise = 0.3
 
 import radar_gui as gui   # noqa: E402 -- must follow install(); it reads bu at import
@@ -86,6 +94,8 @@ def main():
     app = gui.App()
     app.withdraw()
     app.cfg.outdir = outdir
+    if URI:
+        app.cfg.uri = URI
     app.cfg.lo = 1828.0e6          # the simulator's carrier
     tab = app.live_tab
     print(f"outdir {outdir}")
@@ -171,9 +181,18 @@ def main():
     errs = [e for e in events if e["text"].startswith("capture error")]
     recon = [e for e in events if e["text"] == "reconnected"]
     after = [f for f in frames if errs and f["t_rel"] > errs[-1]["t_rel"]]
-    check("a dropped link reconnects instead of ending the session",
-          len(errs) >= 1 and len(recon) == len(errs) and len(after) >= 3,
-          f"{len(errs)} errors, {len(recon)} reconnects, {len(after)} frames after")
+    if URI:
+        # On the B210 configure_rx itself reads the radio (the channel-slip
+        # check), so an injected error can also hit a reconnect attempt, which
+        # then retries: require recovery, not one reconnect per error.
+        last_err = errs[-1]["t_rel"] if errs else None
+        check("a dropped link reconnects instead of ending the session",
+              len(errs) >= 1 and recon and recon[-1]["t_rel"] >= last_err and len(after) >= 3,
+              f"{len(errs)} errors, {len(recon)} reconnects, {len(after)} frames after")
+    else:
+        check("a dropped link reconnects instead of ending the session",
+              len(errs) >= 1 and len(recon) == len(errs) and len(after) >= 3,
+              f"{len(errs)} errors, {len(recon)} reconnects, {len(after)} frames after")
 
     texts = [e["text"] for e in events]
     check("event marks logged", "TARGET IN" in texts and "during burst" in texts, str(texts))
@@ -243,8 +262,19 @@ def main():
     check("200 ms frames run and are logged", ok and len(cfr) >= 5, f"{len(cfr)} frames")
     check("raw I/Q recorded for every 4th frame only",
           [f["i"] for f in cfr if f["iq_file"]] == [f["i"] for f in cfr if f["i"] % 4 == 0])
-    check("radio queue set-up is logged (sim has no libiio buffer: flush mode)",
-          any(t.startswith("radio queue:") and "flush" in t for t in cev), str([t for t in cev if "queue" in t]))
+    if URI:
+        check("B210 frame set-up is logged (one timed burst per frame, no queue)",
+              any(t.startswith("radio: B210") and "burst" in t for t in cev),
+              str([t for t in cev if t.startswith("radio")]))
+        check("B210 channel-alignment verdict is logged in the session",
+              any(t.startswith("channel alignment: aligned") for t in cev),
+              str([t for t in cev if "alignment" in t]))
+        check("B210 frames carry UHD's measured overflow count, and none overflowed",
+              all(f.get("overflows") == 0 and not f["gap_risk"] for f in cfr))
+    else:
+        check("radio queue set-up is logged (sim has no libiio buffer: flush mode)",
+              any(t.startswith("radio queue:") and "flush" in t for t in cev),
+              str([t for t in cev if "queue" in t]))
     check("every frame carries a gap-risk flag and read rate",
           all("gap_risk" in f and f["read_msps"] for f in cfr))
     check("5 Hz Doppler cells put the car within one cell of its true Doppler",
@@ -310,7 +340,7 @@ def main():
           and not tab.record_var.get())
 
     app.destroy()
-    sim_board.uninstall()
+    SIM.uninstall()
     print()
     if failures:
         print(f"{len(failures)} FAILURE(S): " + "; ".join(failures))

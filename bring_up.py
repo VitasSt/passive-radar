@@ -85,6 +85,13 @@ import sys
 def _bootstrap_macos_dylibs():
     if sys.platform != "darwin":
         return
+    # An interpreter that ships its OWN libiio (the conda env `gr`: libiio
+    # 0.26 + pylibiio 0.26, installed together) finds it already. Prepending
+    # Homebrew's 0.25 there would pair the 0.26 binding with the 0.25 library
+    # -- measured 2026-09-30 -- so leave that environment alone. The base env
+    # has no libiio of its own and still needs the Homebrew path.
+    if os.path.exists(os.path.join(sys.prefix, "lib", "libiio.dylib")):
+        return
     candidate_dirs = ["/opt/homebrew/lib", "/usr/local/lib"]
     found = [d for d in candidate_dirs if os.path.exists(os.path.join(d, "libiio.dylib"))]
     if not found:
@@ -114,16 +121,28 @@ _bootstrap_macos_dylibs()
 # require_hardware(), and they fail with the full diagnostic below.
 # ---------------------------------------------------------------------------
 adi = None
+uhd = None
 
 
-def try_import_hardware():
-    """Attempt the pyadi-iio import. Returns (ok, error_or_None), prints nothing.
+def try_import_hardware(backend="iio"):
+    """Attempt the driver import for a backend ("iio" = pyadi-iio for the
+    LibreSDR, "uhd" = Ettus UHD for the B210). Returns (ok, error_or_None),
+    prints nothing.
 
     Separate from require_hardware() so `doctor` can report the driver state as
     one line among many rather than dumping a full diagnostic to stderr in the
     middle of a checklist.
     """
-    global adi
+    global adi, uhd
+    if backend == "uhd":
+        if uhd is not None:
+            return True, None
+        try:
+            import uhd as _uhd
+        except Exception as e:  # noqa: BLE001 -- deliberately broad, a startup diagnostic
+            return False, e
+        uhd = _uhd
+        return True, None
     if adi is not None:
         return True, None
     try:
@@ -135,35 +154,46 @@ def try_import_hardware():
     return True, None
 
 
-def require_hardware():
-    """Import pyadi-iio, or exit with the full 'why did this fail' diagnostic."""
-    ok, e = try_import_hardware()
-    if not ok:
+def require_hardware(backend="iio"):
+    """Import the backend's driver, or exit with the full 'why did this fail' diagnostic."""
+    ok, e = try_import_hardware(backend)
+    if ok:
+        return uhd if backend == "uhd" else adi
+    if backend == "uhd":
         sys.stderr.write(
             "\n"
-            "Could not import pyadi-iio / libiio.\n"
+            "Could not import UHD (the Ettus driver for the B210 Kintex-7).\n"
             f"  Underlying error: {type(e).__name__}: {e}\n\n"
-            "This mode needs the radio. (Modes that only read files -- analyze,\n"
-            "selftest -- run fine without it, in any Python with numpy+scipy.)\n\n"
-            "This is almost always one of:\n"
-            "  1. libiio.dylib isn't on the dynamic linker's search path.\n"
-            "     Fix:  export DYLD_LIBRARY_PATH=/opt/homebrew/lib\n"
-            "     (this script tries to set that automatically before importing,\n"
-            "     so if you're seeing this, check the file actually exists there:\n"
-            "     ls -la /opt/homebrew/lib/libiio*.dylib)\n"
-            "  2. libiio / libad9361-iio / pyadi-iio aren't installed in THIS\n"
-            "     Python's environment. Check: pip show pyadi-iio pylibiio\n"
-            "     Or use the conda interpreter directly:\n"
-            "     /opt/homebrew/Caskroom/miniforge/base/bin/python3 bring_up.py ...\n"
-            "  3. The dylib's install_name/id is broken (rare, only if you hand-\n"
-            "     built it unusually). Check: otool -L /opt/homebrew/lib/libiio.dylib\n"
-            "     and compare against: install_name_tool -id <path> <path>\n"
+            "UHD 4.10 with its Python bindings lives in the conda env `gr`:\n"
+            "    /opt/homebrew/Caskroom/miniforge/base/envs/gr/bin/python3 bring_up.py ...\n"
+            "(./field_day.command picks that interpreter automatically.)\n"
         )
         sys.exit(1)
-    return adi
+    sys.stderr.write(
+        "\n"
+        "Could not import pyadi-iio / libiio.\n"
+        f"  Underlying error: {type(e).__name__}: {e}\n\n"
+        "This mode needs the radio. (Modes that only read files -- analyze,\n"
+        "selftest -- run fine without it, in any Python with numpy+scipy.)\n\n"
+        "This is almost always one of:\n"
+        "  1. libiio.dylib isn't on the dynamic linker's search path.\n"
+        "     Fix:  export DYLD_LIBRARY_PATH=/opt/homebrew/lib\n"
+        "     (this script tries to set that automatically before importing,\n"
+        "     so if you're seeing this, check the file actually exists there:\n"
+        "     ls -la /opt/homebrew/lib/libiio*.dylib)\n"
+        "  2. libiio / libad9361-iio / pyadi-iio aren't installed in THIS\n"
+        "     Python's environment. Check: pip show pyadi-iio pylibiio\n"
+        "     Or use a conda interpreter that has them (`gr` or base):\n"
+        "     /opt/homebrew/Caskroom/miniforge/base/envs/gr/bin/python3 bring_up.py ...\n"
+        "  3. The dylib's install_name/id is broken (rare, only if you hand-\n"
+        "     built it unusually). Check: otool -L /opt/homebrew/lib/libiio.dylib\n"
+        "     and compare against: install_name_tool -id <path> <path>\n"
+    )
+    sys.exit(1)
 
 
 import argparse
+import contextlib
 import dataclasses
 import datetime
 import json
@@ -316,6 +346,44 @@ def apply_session_defaults(args, keys=("lo", "gain0", "gain1", "sample_rate", "r
     return used
 
 
+RADIO_MODES = ("doctor", "sweep", "gains", "mapping", "coherence", "livecheck",
+               "monitor", "capture")
+
+
+def session_board(session):
+    """Which board a session's gains/roles were measured on. Sessions written
+    before the B210 existed (2026-09-30) carry no "board" and are the
+    LibreSDR's."""
+    return session.get("board", "iio")
+
+
+def board_session_keys(args):
+    """Recorded with every calibration value saved, so the CLI follows the
+    board and a value measured on one board is never silently used on the other."""
+    return {"uri": args.uri, "board": board_backend(args.uri)}
+
+
+def resolve_board(args):
+    """--uri: the command line, else the session file, else the LibreSDR.
+
+    Then warn if the saved gains/roles came from the OTHER board: gains do not
+    transfer between the LibreSDR and the B210, and the B210's channel roles
+    are whatever its own disconnect test says -- a mirrored role assignment
+    moves every echo to negative delay, where nothing searches."""
+    session = load_session(args.outdir)
+    if "uri" not in args.explicitly_set and session.get("uri"):
+        args.uri = session["uri"]
+        print(f"Using board from {session_path(args.outdir)}: --uri {args.uri}")
+    calibrated = [k for k in ("gain0", "gain1", "channel_roles") if k in session]
+    if calibrated and session_board(session) != board_backend(args.uri):
+        print(f"WARNING: {', '.join(calibrated)} in {session_path(args.outdir)} were measured on "
+              f"the {board_name(session_board(session))}, but this run uses the "
+              f"{board_name(board_backend(args.uri))} ({args.uri}).")
+        print("  Gains do not transfer between boards, and channel roles must be MEASURED on")
+        print("  this one: run gains, then mapping --disconnected reference (or the GUI's")
+        print("  Calibration wizard) before trusting any result.")
+
+
 def session_roles(args):
     """ChannelRoles for this run: CLI flag, else session file, else confirmed wiring."""
     if getattr(args, "ref_chan", None) is not None:
@@ -351,12 +419,35 @@ def is_power_of_two(n):
 # Context / configuration helpers
 # =============================================================================
 
+# The two boards this tool drives. The URI picks the backend: `ip:` is the
+# LibreSDR over libiio/pyadi, `uhd:` the B210 Kintex-7 over Ettus UHD
+# (uhd_radio.UhdRadio presents pyadi's attribute surface, so nothing above
+# this layer knows which one it has).
+BOARDS = {
+    "LibreSDR (Ethernet, libiio)": "ip:192.168.3.1",
+    "B210 Kintex-7 (USB 3, UHD)": "uhd:type=b200",
+}
+
+
+def board_backend(uri):
+    """"uhd" for a `uhd:` URI, else "iio" (the LibreSDR)."""
+    return "uhd" if str(uri).strip().lower().startswith("uhd:") else "iio"
+
+
+def board_name(backend):
+    return {"uhd": "B210 Kintex-7", "iio": "LibreSDR"}.get(backend, backend)
+
+
 def open_sdr(uri, buffer_size):
-    """Open the ad9361 network context. Raises BringUpError with a clear
-    diagnostic instead of letting a raw libiio exception surface, since 'no
-    context found' from libiio itself is not a helpful message on its own."""
+    """Open the radio named by `uri` with both RX channels enabled. Raises
+    BringUpError with a clear diagnostic instead of letting a raw driver
+    exception surface, since 'no context found' from libiio (or a UHD
+    LookupError) is not a helpful message on its own."""
     if not is_power_of_two(buffer_size):
         raise BringUpError(f"--buffer-size must be a power of two, got {buffer_size}")
+
+    if board_backend(uri) == "uhd":
+        return _open_uhd(uri, buffer_size)
 
     require_hardware()
     print(f"Opening ad9361 context at {uri!r} ...")
@@ -383,6 +474,70 @@ def open_sdr(uri, buffer_size):
     return sdr
 
 
+def _open_uhd(uri, buffer_size):
+    require_hardware("uhd")
+    import uhd_radio
+    try:
+        dev_args = uhd_radio.device_args_from_uri(uri)
+    except FileNotFoundError as e:
+        raise BringUpError(str(e)) from e
+    print(f"Opening UHD device {dev_args!r} ...")
+    try:
+        sdr = uhd_radio.UhdRadio(dev_args)
+    except Exception as e:  # noqa: BLE001
+        raise BringUpError(
+            f"Could not open UHD device {dev_args!r}: {type(e).__name__}: {e}\n"
+            "  Checklist:\n"
+            "    - uhd_find_devices  (is the board on USB at all? It shows as\n"
+            "      WestBridge/Cypress until firmware loads, then Ettus Research)\n"
+            "    - a USB 3 port and cable (Type-C); the board wants SuperSpeed\n"
+            "    - 'fx3 is in state 5' means the STOCK image was tried: replug USB,\n"
+            "      and keep fpga=<...kintex7_opensourcesdrlab.bin> in the URI\n"
+            "    - only one program can hold the board: close uhd_fft, GNU Radio,\n"
+            "      and any other bring_up/GUI session\n"
+        ) from e
+    sdr.rx_enabled_channels = [0, 1]
+    sdr.rx_buffer_size = int(buffer_size)
+    print(f"  device OK: {sdr.describe()}")
+    print(f"  rx_enabled_channels={sdr.rx_enabled_channels}, rx_buffer_size={sdr.rx_buffer_size}")
+    return sdr
+
+
+def is_uhd(sdr):
+    return getattr(sdr, "backend", None) == "uhd"
+
+
+def close_sdr(sdr):
+    """Release the radio. A no-op for a libiio context (dropping the reference
+    is enough); for UHD it frees the USB device so it can be reopened --
+    UHD will not open a second handle on a board that still has one."""
+    close = getattr(sdr, "close", None)
+    if callable(close):
+        close()
+
+
+@contextlib.contextmanager
+def opened_sdr(uri, buffer_size):
+    """open_sdr() that always releases the radio, even when the work fails --
+    otherwise the traceback keeps a UHD handle alive and the next open finds
+    the board busy."""
+    sdr = open_sdr(uri, buffer_size)
+    try:
+        yield sdr
+    finally:
+        close_sdr(sdr)
+
+
+def rx_gap_report(sdr):
+    """Measured gaps in the most recent capture_samples(): None where the
+    backend cannot measure them (libiio, sim_board) and callers fall back to
+    the read-rate estimate; else {"overflows", "dropped_samples"}."""
+    if not is_uhd(sdr):
+        return None
+    return {"overflows": int(sdr.last_overflows),
+            "dropped_samples": int(sdr.last_dropped_samples)}
+
+
 def configure_rx(sdr, sample_rate_hz, rf_bandwidth_hz, lo_hz, gain0_db, gain1_db, roles=None):
     """Apply the standard RX configuration and read every setting back.
 
@@ -393,12 +548,17 @@ def configure_rx(sdr, sample_rate_hz, rf_bandwidth_hz, lo_hz, gain0_db, gain1_db
     is nothing for the receiver but matters a lot if you assumed you knew
     the exact center frequency), so we always print actual vs. requested.
     """
-    if sample_rate_hz > MAX_SAFE_SAMPLE_RATE_HZ + 1000:
+    # Per board: the LibreSDR's Ethernet link, or the B210's USB 3 (measured
+    # gap-free to 20 MSPS with benchmark_rate), each from its own measurement.
+    max_fs = getattr(sdr, "MAX_SAFE_SAMPLE_RATE_HZ", MAX_SAFE_SAMPLE_RATE_HZ)
+    if sample_rate_hz > max_fs + 1000:
+        link = ("USB 3 link (2x2 streaming measured 0 overruns at 20 MSPS, 2.2% dropped "
+                "at 30.72 MSPS)" if is_uhd(sdr) else
+                "link (2x2 MIMO over this network backend saturates around 15.36 MSPS; "
+                "10 MSPS is the tested-safe sustained rate with ~12% margin over 30s)")
         raise BringUpError(
             f"Requested sample_rate {sample_rate_hz/1e6:.3f} MSPS exceeds the measured "
-            f"sustained throughput ceiling of {MAX_SAFE_SAMPLE_RATE_HZ/1e6:.1f} MSPS for "
-            "this link (2x2 MIMO over this network backend saturates around 15.36 MSPS; "
-            "10 MSPS is the tested-safe sustained rate with ~12% margin over 30s). "
+            f"sustained throughput ceiling of {max_fs/1e6:.1f} MSPS for this {link}. "
             "Refusing to configure -- this would silently drop samples."
         )
 
@@ -498,7 +658,29 @@ def configure_rx(sdr, sample_rate_hz, rf_bandwidth_hz, lo_hz, gain0_db, gain1_db
           f"({roles.label(1)})")
     print(f"  channel roles     {roles.describe()}")
 
+    backend = "uhd" if is_uhd(sdr) else "iio"
+    print(f"  board             {board_name(backend)}")
+    alignment = None
+    if backend == "uhd":
+        # The B210 sometimes starts chan0 one sample early (per open, measured
+        # 2026-09-30); a surveillance channel ahead of the reference puts the
+        # direct path at negative delay, where ECA-B cannot cancel it.
+        alignment = sdr.align_channels()
+        m = alignment["measured"]
+        where = (f"at {m['lo_hz'] / 1e6:.1f} MHz, |rho| {m['rho_peak']:.2f}, "
+                 f"lag {m['frac_lag']:+.2f} samples")
+        if alignment["verdict"] == "aligned":
+            print(f"  channel alignment aligned ({where})")
+        elif alignment["verdict"] == "corrected":
+            print(f"  channel alignment ONE-SAMPLE SLIP this open -- corrected ({where})")
+        else:
+            print(f"  channel alignment UNVERIFIED: too little common signal to measure the "
+                  f"B210's per-open one-sample slip ({where}).")
+            print("                    Point both antennas at the tower for a moment and re-run, "
+                  "or trust nothing at lag -1.")
     return {
+        "backend": backend,
+        "channel_alignment": alignment,
         "sample_rate_hz": actual_fs,
         "rf_bandwidth_hz": actual_bw,
         "lo_hz": actual_lo,
@@ -526,7 +708,13 @@ def raw_rx_rows(sdr):
     bit for bit (verified on the board against chan.read() of the same
     buffer). Returns None when there is no raw libiio buffer (sim_board), so
     callers fall back to sdr.rx().
+
+    On the B210 (UhdRadio) the rows come from the radio's own rx_rows(): the
+    running continuous stream inside stream_capture, else one fresh burst.
     """
+    uhd_rows = getattr(sdr, "rx_rows", None)
+    if is_uhd(sdr) and callable(uhd_rows):
+        return uhd_rows()
     buf = getattr(sdr, "_rxbuf", None)
     if buf is None and hasattr(sdr, "_rx_init_channels") and hasattr(sdr, "_rxadc"):
         sdr._rx_init_channels()
@@ -604,7 +792,11 @@ def reset_rx(sdr):
 
 
 def flush_rx(sdr, n_buffers):
-    """Read and discard n buffers (stale kernel-queue data after a pause)."""
+    """Read and discard n buffers (stale kernel-queue data after a pause).
+    Nothing to do on the B210: every frame is its own timed burst, so no
+    stale data queues up between frames."""
+    if is_uhd(sdr):
+        return
     for _ in range(n_buffers):
         if raw_rx_rows(sdr) is None:
             sdr.rx()
@@ -614,7 +806,11 @@ def capture_samples(sdr, n_samples):
     """Pull >= n_samples from both channels and trim to exactly n_samples.
     Loops buffer reads as needed since rx_buffer_size caps a single call.
     Uses the raw libiio path when available (see raw_rx_rows) -- it is the
-    only way this laptop keeps up with 10 MSPS -- else sdr.rx()."""
+    only way this laptop keeps up with 10 MSPS -- else sdr.rx().
+    On the B210 it is one timed burst of exactly n_samples (contiguous by
+    construction); rx_gap_report() then says whether it overflowed."""
+    if is_uhd(sdr):
+        return sdr.capture(n_samples)
     parts, got = [], 0
     rows = raw_rx_rows(sdr)
     if rows is not None:
@@ -851,7 +1047,8 @@ def cmd_sweep(args):
         # Saved rather than printed-and-retyped: this value is in Hz, the table
         # above is in MHz, and copying between the two is the exact slip that
         # needed its own error message in configure_rx.
-        save_session(args.outdir, {"lo": float(best[0]), "channel_roles": roles.to_dict()})
+        save_session(args.outdir, {"lo": float(best[0]), "channel_roles": roles.to_dict(),
+                                   **board_session_keys(args)})
     else:
         print("No candidates found above threshold. With indoor/unaimed antennas this alone "
               "isn't alarming, but if the WHOLE band looks like flat noise with zero structure, "
@@ -953,7 +1150,8 @@ def cmd_gains(args):
         print("\n  Both channels are in the target window with no clipping.")
         save_session(args.outdir, {"gain0": float(args.gain0), "gain1": float(args.gain1),
                                    "lo": float(cfg["lo_hz"]),
-                                   "channel_roles": roles.to_dict()})
+                                   "channel_roles": roles.to_dict(),
+                                   **board_session_keys(args)})
     else:
         print("\n  Not yet in the target window. Re-run with:")
         print(f"    python3 bring_up.py gains --gain0 {rec['gain0']} --gain1 {rec['gain1']}")
@@ -1095,7 +1293,8 @@ def cmd_mapping(args):
                           f"({roles.describe()}). The measurement wins -- it is the physical "
                           "wiring. Saving the measured mapping; re-run coherence before "
                           "capturing anything.")
-                save_session(args.outdir, {"channel_roles": concluded.to_dict()})
+                save_session(args.outdir, {"channel_roles": concluded.to_dict(),
+                                           **board_session_keys(args)})
         else:
             print("\nPlain language: physically disconnect ONE antenna and rerun this mode with "
                   "a new --label AND --disconnected reference|surveillance. Whichever logical "
@@ -1147,6 +1346,7 @@ def cmd_coherence(args):
         "gain_control_mode_chan1": cfg["gain_control_mode_chan1"],
         "rx_hardwaregain_chan0_db": cfg["rx_hardwaregain_chan0_db"],
         "rx_hardwaregain_chan1_db": cfg["rx_hardwaregain_chan1_db"],
+        "channel_alignment": cfg.get("channel_alignment"),
         "duration_s": args.duration,
         # Recorded so a capture can never again be ambiguous about which
         # stream was the reference and which the surveillance channel.
@@ -1421,8 +1621,54 @@ def cmd_doctor(args):
 
     def _context():
         sdr = open_sdr(args.uri, args.buffer_size)
+        if is_uhd(sdr):
+            detail = f"opens, FPGA loaded: {sdr.describe()}"
+            close_sdr(sdr)
+            return True, detail
         del sdr
         return True, "IIO context opens, both RX channels enabled"
+
+    def _uhd_import():
+        ok, err = try_import_hardware("uhd")
+        if not ok:
+            return False, (f"{type(err).__name__} -- not importable in THIS Python; use the "
+                           "`gr` conda interpreter")
+        return True, f"UHD {uhd.get_version_string()}"
+
+    def _fpga_image():
+        import uhd_radio
+        try:
+            dev_args = uhd_radio.device_args_from_uri(args.uri)
+        except FileNotFoundError as e:
+            return False, str(e)
+        img = dict(kv.split("=", 1) for kv in dev_args.split(",") if "=" in kv).get("fpga", "")
+        if not os.path.isfile(img):
+            return False, f"fpga={img} does not exist"
+        return True, os.path.basename(img)
+
+    def _uhd_find():
+        find_args = ",".join(kv for kv in args.uri[4:].split(",")
+                             if kv.strip() and not kv.strip().startswith("fpga="))
+        found = uhd.find(find_args)
+        if not found:
+            return False, (f"no UHD device matches {find_args!r} -- USB cable, power, "
+                           "`uhd_find_devices`")
+        return True, "; ".join(d.to_string() for d in found)
+
+    def _usb3():
+        if sys.platform != "darwin":
+            return True, "not checked on this OS (uhd_usrp_probe says 'Operating over USB 3')"
+        import subprocess
+        out = subprocess.run(["system_profiler", "SPUSBDataType"], capture_output=True,
+                             text=True, timeout=30).stdout
+        i = out.find("Ettus Research")
+        if i < 0:
+            return False, "no Ettus Research device in system_profiler (firmware not loaded?)"
+        speeds = [ln.split(":", 1)[1].strip() for ln in out[max(0, i - 800):i].splitlines()
+                  if ln.strip().startswith("Speed:")]
+        speed = speeds[-1] if speeds else "unknown"
+        ok = "Gb/s" in speed
+        return ok, (f"{speed}" + ("" if ok else " -- USB 2: use a USB 3 port and cable"))
 
     def _disk():
         usage = shutil.disk_usage(args.outdir if os.path.isdir(args.outdir) else ".")
@@ -1447,15 +1693,28 @@ def cmd_doctor(args):
     check("saved session", _session)
     check("capture disk space", _disk)
 
-    print("\nRadio (needs the board powered and cabled):")
-    dylib_ok = check("libiio dylib present", _dylib)
-    adi_ok = check("pyadi-iio import", _adi)
-    ping_ok = check("board responds to ping", _ping)
-    if adi_ok and ping_ok:
-        check("IIO context opens", _context)
+    backend = board_backend(args.uri)
+    print(f"\nRadio: {board_name(backend)} at {args.uri} (needs the board powered and cabled):")
+    dylib_ok = adi_ok = ping_ok = uhd_ok = True
+    if backend == "uhd":
+        uhd_ok = check("UHD import", _uhd_import)
+        img_ok = check("vendor FPGA image (Kintex)", _fpga_image)
+        found_ok = uhd_ok and check("B210 found on USB", _uhd_find)
+        if uhd_ok and img_ok and found_ok:
+            if check("UHD device opens (FPGA loads)", _context):
+                check("USB 3 SuperSpeed", _usb3)
+        else:
+            print("  [skip] UHD device opens                  "
+                  "(needs UHD, the Kintex image and a board on USB)")
     else:
-        print("  [skip] IIO context opens                 "
-              "(needs pyadi-iio and a reachable board)")
+        dylib_ok = check("libiio dylib present", _dylib)
+        adi_ok = check("pyadi-iio import", _adi)
+        ping_ok = check("board responds to ping", _ping)
+        if adi_ok and ping_ok:
+            check("IIO context opens", _context)
+        else:
+            print("  [skip] IIO context opens                 "
+                  "(needs pyadi-iio and a reachable board)")
 
     failed = [name for name, ok, _d, _f in checks if not ok]
     print()
@@ -1468,6 +1727,9 @@ def cmd_doctor(args):
             print("\n  For the driver problems, README section 3 has the full fix. Short version:")
             print("    export DYLD_LIBRARY_PATH=/opt/homebrew/lib")
             print("    /opt/homebrew/Caskroom/miniforge/base/bin/python3 bring_up.py doctor")
+        if not uhd_ok:
+            print("\n  UHD lives in the `gr` conda env:")
+            print("    /opt/homebrew/Caskroom/miniforge/base/envs/gr/bin/python3 bring_up.py doctor")
         if not ping_ok:
             print("\n  For the network problem, README section 2. Short version:")
             print('    networksetup -setmanual "AX88179B" 192.168.3.10 255.255.255.0')
@@ -1565,6 +1827,10 @@ def stream_capture(sdr, outdir, n_samples, fs, sidecar_meta, max_file_bytes,
     rx buffer regardless of capture length, and the file stays a plain .npy that
     np.load reads normally. It also means a capture interrupted at 38 s leaves
     38 s of valid data on disk instead of nothing.
+
+    On the B210 the capture is one continuous UHD stream, and gaps are
+    MEASURED: overflows and time-stamp jumps are counted, and the sidecar's
+    gap-free prefix is the row where the first one happened.
     """
     os.makedirs(outdir, exist_ok=True)
     check_free_space(outdir, n_samples * CAPTURE_DTYPE.itemsize)
@@ -1572,14 +1838,18 @@ def stream_capture(sdr, outdir, n_samples, fs, sidecar_meta, max_file_bytes,
     rows_per_file = int(max_file_bytes // CAPTURE_DTYPE.itemsize)
     files = []
     written = 0
-    deep = set_kernel_buffers(sdr, CAPTURE_KERNEL_BUFFERS)
+    uhd_stream = is_uhd(sdr)
+    deep = False if uhd_stream else set_kernel_buffers(sdr, CAPTURE_KERNEL_BUFFERS)
     queue_samples = CAPTURE_KERNEL_BUFFERS * int(getattr(sdr, "rx_buffer_size", 1 << 17)) if deep \
         else 4 * int(getattr(sdr, "rx_buffer_size", 1 << 17))
     t0 = time.time()
     t_report = t0
     interrupted = False
+    carry = None      # rows read past the end of one chunk file, for the next
 
     try:
+        if uhd_stream:
+            sdr.start_stream()
         while written < n_samples:
             this_file = min(rows_per_file, n_samples - written)
             fname = f"capture_{len(files):04d}.npy"
@@ -1589,10 +1859,15 @@ def stream_capture(sdr, outdir, n_samples, fs, sidecar_meta, max_file_bytes,
             filled = 0
             try:
                 while filled < this_file:
-                    rows = raw_rx_rows(sdr)
+                    rows, carry = (carry, None) if carry is not None else (raw_rx_rows(sdr), None)
                     if rows is not None:      # fast path: straight copy, no conversion
                         got = min(len(rows), this_file - filled)
                         arr[filled:filled + got] = rows[:got]
+                        if got < len(rows):
+                            # A buffer straddling the chunk-file boundary: keep
+                            # the rest for the next file. Dropping it left an
+                            # unrecorded one-buffer gap every 2 GiB.
+                            carry = rows[got:]
                     else:
                         d = sdr.rx()
                         got = min(len(d[0]), this_file - filled)
@@ -1631,21 +1906,39 @@ def stream_capture(sdr, outdir, n_samples, fs, sidecar_meta, max_file_bytes,
             if interrupted:
                 break
     finally:
+        if uhd_stream:
+            sdr.stop_stream()
         elapsed = time.time() - t0
         if deep:
             set_kernel_buffers(sdr, restore_kernel_buffers)
         eff = (written / elapsed / 1e6) if elapsed > 0 else 0.0
-        gapfree = gapfree_samples_estimate(eff, fs, queue_samples)
-        if gapfree is not None and written:
-            print(f"    gap-free estimate: first {min(gapfree, written) / fs:.1f} s "
-                  f"({CAPTURE_KERNEL_BUFFERS if deep else 4}-buffer queue at "
-                  f"{eff:.2f} MSPS read rate); after that, buffers were dropped")
         sidecar = dict(sidecar_meta)
-        sidecar.update({
-            "kernel_buffers": CAPTURE_KERNEL_BUFFERS if deep else 4,
-            "gapfree_samples_estimate": (int(written) if gapfree is None
-                                         else int(min(gapfree, written))),
-        })
+        if uhd_stream:
+            st = dict(sdr.stream_stats)
+            first_gap = st.get("first_gap_row")
+            if first_gap is not None and written:
+                print(f"    GAPS: {st['overflows']} overflow(s), "
+                      f"{st['dropped_samples']:,} samples dropped; gap-free for the first "
+                      f"{min(first_gap, written) / fs:.1f} s (measured, not estimated)")
+            sidecar.update({
+                "backend": "uhd",
+                "overflows": int(st["overflows"]),
+                "dropped_samples": int(st["dropped_samples"]),
+                "gapfree_samples_estimate": int(written if first_gap is None
+                                                else min(first_gap, written)),
+                "gapfree_measured": True,
+            })
+        else:
+            gapfree = gapfree_samples_estimate(eff, fs, queue_samples)
+            if gapfree is not None and written:
+                print(f"    gap-free estimate: first {min(gapfree, written) / fs:.1f} s "
+                      f"({CAPTURE_KERNEL_BUFFERS if deep else 4}-buffer queue at "
+                      f"{eff:.2f} MSPS read rate); after that, buffers were dropped")
+            sidecar.update({
+                "kernel_buffers": CAPTURE_KERNEL_BUFFERS if deep else 4,
+                "gapfree_samples_estimate": (int(written) if gapfree is None
+                                             else int(min(gapfree, written))),
+            })
         sidecar.update({
             "dtype": "structured: [('ch0_i','<i2'),('ch0_q','<i2'),('ch1_i','<i2'),('ch1_q','<i2')]",
             "bytes_per_sample_row": CAPTURE_DTYPE.itemsize,
@@ -1727,6 +2020,7 @@ def cmd_capture(args):
         "gain_control_mode_chan1": cfg["gain_control_mode_chan1"],
         "rx_hardwaregain_chan0_db": cfg["rx_hardwaregain_chan0_db"],
         "rx_hardwaregain_chan1_db": cfg["rx_hardwaregain_chan1_db"],
+        "channel_alignment": cfg.get("channel_alignment"),
         "duration_s": args.duration,
         "channel_roles": roles.to_dict(),
         "pre_capture_coherence": coh.value,
@@ -1741,10 +2035,19 @@ def cmd_capture(args):
         print("  (interrupted -- the sidecar records the true length, so this capture is "
               "still fully usable)")
     dropped = 1.0 - (written / elapsed) / fs if elapsed > 0 else 0
-    if not interrupted and dropped > 0.02:
+    if is_uhd(sdr):
+        st = sdr.stream_stats
+        if st.get("overflows"):
+            print(f"  WARNING: {st['overflows']} overflow(s), {st['dropped_samples']:,} samples "
+                  "dropped (measured by UHD). The sidecar's gap-free prefix stops at the first; "
+                  "`analyze` stays inside it. Check the disk keeps up with 80 MB/s.")
+        else:
+            print("  0 overflows -- the whole capture is contiguous (measured by UHD).")
+    elif not interrupted and dropped > 0.02:
         print(f"  WARNING: effective rate is {dropped * 100:.1f}% below the configured "
               f"{fs / 1e6:.2f} MSPS -- the link may be dropping samples. A partially dropped "
               "capture looks fine but corrupts every coherence measurement made from it.")
+    close_sdr(sdr)
     print(f"  {outdir}")
     print(f"\nNext:  python3 bring_up.py analyze {outdir}")
 
@@ -2242,6 +2545,9 @@ def cmd_livecheck(args):
     cfg = configure_rx(sdr, args.sample_rate, args.rf_bandwidth, args.lo,
                        args.gain0, args.gain1, roles=session_roles(args))
     fs = cfg["sample_rate_hz"]
+    if is_uhd(sdr):
+        _livecheck_uhd(sdr, fs, args.frames)
+        return
     buf = int(getattr(sdr, "rx_buffer_size", args.buffer_size))
     print(f"\n  {'preset':>8} {'queue':>12} {'mode':>6} {'reset ms':>9} {'read MSPS':>10} "
           f"{'gap-risk':>9} {'frame ms':>9}  verdict")
@@ -2284,6 +2590,40 @@ def cmd_livecheck(args):
         print("  consider a lower sample rate. Record the table above in CLAUDE.md.")
 
 
+def _livecheck_uhd(sdr, fs, n_frames):
+    """livecheck on the B210: no kernel queue to size. Each live frame is one
+    timed burst, so what matters is whether the host keeps up WITHIN a burst
+    -- counted as UHD overflows, per preset."""
+    print(f"\n  {'preset':>8} {'read ms':>8} {'read MSPS':>10} {'overflows':>10} "
+          f"{'dropped':>9} {'gap frames':>11}  verdict")
+    safe = []
+    for ms in (50, 100, 200, 400):
+        n = int(round(ms * 1e-3 * fs))
+        reads, ovf, dropped, gap_frames = [], 0, 0, 0
+        for _ in range(n_frames):
+            t0 = time.time()
+            capture_samples(sdr, n)
+            reads.append(time.time() - t0)
+            rep = rx_gap_report(sdr)
+            ovf += rep["overflows"]
+            dropped += rep["dropped_samples"]
+            gap_frames += bool(rep["overflows"] or rep["dropped_samples"])
+        ok = gap_frames == 0
+        if ok:
+            safe.append(ms)
+        print(f"  {ms:6d}ms {np.median(reads) * 1e3:8.0f} {n / np.median(reads) / 1e6:10.2f} "
+              f"{ovf:10d} {dropped:9d} {gap_frames:5d}/{n_frames:<5d}  "
+              f"{'OK' if ok else 'GAPS -- do not use live'}")
+    close_sdr(sdr)
+    print()
+    print("  B210: each frame is one timed burst, contiguous by construction; the read")
+    print("  time includes the ~10 ms timed-start lead. Overflows are counted by UHD.")
+    if safe:
+        print(f"  Gap-free integration presets on this laptop: {', '.join(f'{m} ms' for m in safe)}.")
+    else:
+        print("  No preset was gap-free. Check the USB 3 link (doctor) and close other apps.")
+
+
 def cmd_selftest(args):
     print_header("SELFTEST -- DSP chain validation (no hardware needed)")
     dsp.run_self_tests()
@@ -2301,14 +2641,19 @@ def build_parser():
     p = argparse.ArgumentParser(
         prog="bring_up.py",
         description=(
-            "LibreSDR (AD9361 2x2 MIMO) bring-up & diagnostics for a passive "
+            "LibreSDR / B210 Kintex-7 (AD9361 2x2 MIMO) bring-up & diagnostics for a passive "
             "coherent radar front end. Run order: sweep -> gains -> mapping -> coherence."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("--uri", default="ip:192.168.3.1", help="IIO context URI")
+    p.add_argument("--uri", default=BOARDS["LibreSDR (Ethernet, libiio)"],
+                    help="radio: ip:<addr> = LibreSDR over libiio; uhd:<device args> = B210 "
+                         "Kintex-7 over UHD, e.g. uhd:type=b200 or uhd:serial=30AA038 (the "
+                         "vendor Kintex FPGA image is added unless fpga= is given). Default: "
+                         "the board saved in the session file, else the LibreSDR")
     p.add_argument("--sample-rate", type=float, default=10e6,
-                    help="RX sample rate, Hz (hard-capped at the measured 10 MSPS link ceiling)")
+                    help="RX sample rate, Hz (hard-capped at the board's measured link ceiling: "
+                         "10 MSPS LibreSDR, 20 MSPS B210)")
     p.add_argument("--rf-bandwidth", type=float, default=10e6, help="RX analog filter bandwidth, Hz")
     p.add_argument("--gain0", type=float, default=DEFAULT_GAIN0_DB,
                     help="chan0 (surveillance on this rig) rx_hardwaregain, dB")
@@ -2451,6 +2796,8 @@ def main():
     args.explicitly_set = typed
 
     os.makedirs(args.outdir, exist_ok=True)
+    if args.mode in RADIO_MODES:
+        resolve_board(args)
     try:
         {
             "doctor": cmd_doctor,

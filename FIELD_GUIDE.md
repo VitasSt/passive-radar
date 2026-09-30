@@ -1,10 +1,15 @@
-FIELD GUIDE -- LibreSDR passive radar (short version)
-======================================================
+FIELD GUIDE -- LibreSDR / B210 passive radar (short version)
+=============================================================
 Full reference: README.md, and the rest of this Guide tab below.
 
 START
 -----
-1. Board: power + Ethernet, wait ~30 s for it to boot.
+1. Board: LibreSDR = power + Ethernet, wait ~30 s for it to boot.
+   B210 Kintex-7 = one USB 3 cable (Type-C); reference antenna on RX1,
+   surveillance on RX2. Pick it in Configure -> Board, then run the
+   Calibration wizard: gains do not transfer between boards. The terminal
+   must say "channel alignment aligned" or "... corrected" -- if it says
+   UNVERIFIED, aim both antennas at the tower and restart.
 2. Double-click `field_day.command`. It runs the preflight check (`doctor`),
    then opens this GUI with the right Python and keeps the Mac awake.
    Board not answering? The Terminal window prints the network fix.
@@ -55,8 +60,9 @@ It switches itself off below 5 GB free.
   Space  pause / play      Left/Right  step one frame back / forward
          (paused live: the radio and recording keep running; only the view stops)
 
-Live frames have gaps between them. A burst is gap-free for its first
-~1.5-2.7 s (the laptop reads ~7.5 of the radio's 10 MSPS), hence 5 s bursts.
+Live frames have gaps between them. LibreSDR: a burst is gap-free for its
+first ~1.5-2.7 s (the laptop reads ~7.5 of the radio's 10 MSPS), hence 5 s
+bursts. B210: frames and bursts are gap-free (USB 3); any gap is counted.
 The display pauses during a burst. A dropped link or a board reboot
 reconnects by itself (6 tries over ~70 s, logged).
 
@@ -82,7 +88,9 @@ Record it anyway: it is the measurement.
 
 IF SOMETHING GOES WRONG
 -----------------------
-"pyadi-iio cannot be imported"  started with the wrong Python; use field_day.command
+"pyadi-iio / UHD cannot be imported"  wrong Python; use field_day.command
+B210 "BUSY" / "already open"    close uhd_fft, GNU Radio, other sessions
+B210 "fx3 is in state 5"        stock FPGA image was tried: replug the USB cable
 "Hardware busy"                 stop the Calibration/Diagnostics run first
 waterfall solid yellow/clipping re-run calibration (gain step)
 "capture failed" after retries  Stop, check the cable/power, Start again
