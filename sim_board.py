@@ -21,6 +21,9 @@ WHAT IT MODELS (matching the 2026-09-19 rig):
   * a wideband LTE-like block at a configurable carrier, noise elsewhere
   * per-channel gain, and hard ADC clipping at +/-2047 counts
   * a reference antenna that can be "unplugged"
+  * optionally, an illuminator whose power SWINGS from capture to capture
+    (power_swing_db), as the 2026-09-30 tower did by 10-18 dB -- off by
+    default, so every existing test sees the same signal as before
   * inter-channel coherence that drops when the surveillance antenna is
     turned away from the illuminator, as it does in reality
   * optionally, one moving target (add_target): an echo of the reference at
@@ -76,6 +79,7 @@ class SimRadio:
         self.surv_noise = 0.0          # independent receiver noise on surveillance
         self.target = None             # set by add_target()
         self.fail_rx = 0               # next N rx() calls raise, like a dropped link
+        self.power_swing_db = 0.0      # illuminator power drawn per call in [-swing, 0] dB
 
         self._cache_key = None
         self._cache = None
@@ -165,6 +169,8 @@ class SimRadio:
         self._abs += n
 
         ref = base[sl]
+        if self.power_swing_db > 0:          # the tower's load-driven power swing
+            ref = ref * 10 ** (self.rng.uniform(-self.power_swing_db, 0.0) / 20)
         surv = ref if self.coherent else (
             np.sqrt(max(0.0, 1 - self.surv_extra_noise ** 2)) * ref
             + self.surv_extra_noise * indep[sl])
@@ -264,6 +270,25 @@ def _self_check():
         clip = np.mean(np.abs(np.concatenate([c1.real, c1.imag])) >= 0.99 * bu.FULL_SCALE)
         assert clip > 0
         print(f"  ok   high gain clips the ADC ({clip*100:.1f}% of samples)")
+        # The 2026-09-30 trap: a tower whose power swings. A gain tuned on one
+        # quiet 13 ms buffer clips at the loud moments; tuned on the level
+        # survey's worst case, it does not.
+        sdr.rx_hardwaregain_chan1 = 30.0
+        radio.power_swing_db = 15.0
+        singles = [bu.level_survey(sdr, 65536, captures=1, spacing_s=0)[0][1] for _ in range(12)]
+        quiet = min(singles, key=lambda lv: lv["peak_dbfs"])
+        sdr.rx_hardwaregain_chan1 = bu.recommend_gain(30.0, quiet)
+        clip_single = bu.level_survey(sdr, 65536, captures=12, spacing_s=0)[0][1]["clip_pct"]
+        sdr.rx_hardwaregain_chan1 = 30.0
+        survey = bu.level_survey(sdr, 65536, captures=12, spacing_s=0)[0][1]
+        sdr.rx_hardwaregain_chan1 = bu.recommend_gain(30.0, survey)
+        after = bu.level_survey(sdr, 65536, captures=12, spacing_s=0)[0][1]
+        radio.power_swing_db = 0.0
+        assert survey["swing_db"] > 8 and clip_single > 0 and after["clip_pct"] == 0, \
+            (survey["swing_db"], clip_single, after)
+        print(f"  ok   swinging tower ({survey['swing_db']:.0f} dB): gain from one quiet buffer "
+              f"clips ({clip_single:.2f}%), from the level survey it does not "
+              f"(worst peak {after['peak_dbfs']:+.1f} dBFS)")
         print("sim_board self-check passed")
     finally:
         uninstall()

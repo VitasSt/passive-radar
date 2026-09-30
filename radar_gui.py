@@ -778,21 +778,13 @@ class GainsPanel(DiagPanelBase):
         with bu.opened_sdr(cfg.uri, cfg.buffer_size) as sdr:
             applied = bu.configure_rx(sdr, cfg.sample_rate, cfg.rf_bandwidth, p["lo"],
                                       cfg.gain0, cfg.gain1, roles=cfg.roles)
-            ch0, ch1 = bu.capture_samples(sdr, cfg.buffer_size)
+            # Worst case over a few seconds, not one 13 ms buffer (see
+            # bu.level_survey: the 2026-09-30 tower swung 10-18 dB).
+            levels, (ch0, ch1) = bu.level_survey(sdr, cfg.buffer_size)
         roles = cfg.roles
-
-        def stats(chan, requested_gain_db):
-            rails = np.concatenate([chan.real, chan.imag])
-            peak = float(np.max(np.abs(rails)))
-            rms = float(np.sqrt(np.mean(chan.real ** 2 + chan.imag ** 2)))
-            clip_pct = float(np.mean(np.abs(rails) >= 0.99 * bu.FULL_SCALE) * 100)
-            peak_dbfs = 20 * np.log10(max(peak, 1.0) / bu.FULL_SCALE)
-            rec_delta = -4.5 - peak_dbfs
-            return dict(peak=peak, peak_dbfs=peak_dbfs, rms=rms, clip_pct=clip_pct,
-                        headroom_db=-peak_dbfs, recommended_gain_db=requested_gain_db + rec_delta)
-
-        r0 = stats(ch0, applied["rx_hardwaregain_chan0_db"])
-        r1 = stats(ch1, applied["rx_hardwaregain_chan1_db"])
+        r0, r1 = (dict(lv, peak=lv["peak_counts"], rms=lv["rms_counts"], headroom_db=-lv["peak_dbfs"],
+                       recommended_gain_db=bu.recommend_gain(applied[key], lv))
+                  for lv, key in zip(levels, ("rx_hardwaregain_chan0_db", "rx_hardwaregain_chan1_db")))
 
         self.fig.clear()
         axes = self.fig.subplots(1, 2, sharey=True)
@@ -808,8 +800,10 @@ class GainsPanel(DiagPanelBase):
         lines = []
         for name, r in ((f"chan0 ({roles.label(0)})", r0), (f"chan1 ({roles.label(1)})", r1)):
             lines.append(f"{name}:")
-            lines.append(f"  peak      {r['peak']:.0f} cts ({r['peak_dbfs']:+.1f} dBFS)")
-            lines.append(f"  rms       {r['rms']:.1f} cts")
+            lines.append(f"  peak      {r['peak']:.0f} cts ({r['peak_dbfs']:+.1f} dBFS), worst of "
+                         f"{r['captures']} over {r['span_s']:.1f} s")
+            lines.append(f"  rms       {r['rms']:.1f} cts; swing {r['swing_db']:.1f} dB "
+                         f"({r['rms_dbfs_min']:+.1f}..{r['rms_dbfs_max']:+.1f} dBFS)")
             lines.append(f"  clip%     {r['clip_pct']:.3f}%")
             lines.append(f"  headroom  {r['headroom_db']:.1f} dB")
             lines.append(f"  recommend {r['recommended_gain_db']:.1f} dB")
@@ -835,7 +829,7 @@ class GainsPanel(DiagPanelBase):
             colour = "#b00020"
         else:
             status = f"chan0 {r0['peak_dbfs']:+.1f} dBFS, chan1 {r1['peak_dbfs']:+.1f} dBFS"
-            in_window = all(-6.5 <= r["peak_dbfs"] <= -2.5 for r in (r0, r1))
+            in_window = all(bu.in_gain_window(r) for r in (r0, r1))
             colour = "#0a7a2f" if in_window else "#a86414"
         return "\n".join(lines), status, colour
 
@@ -1147,15 +1141,6 @@ class CalibrationWorker(threading.Thread):
         self.sdr.rx_hardwaregain_chan1 = g1
         return self.sdr.rx_hardwaregain_chan0, self.sdr.rx_hardwaregain_chan1
 
-    @staticmethod
-    def _channel_stats(chan):
-        rails = np.concatenate([chan.real, chan.imag])
-        peak = float(np.max(np.abs(rails)))
-        clip_pct = float(np.mean(np.abs(rails) >= 0.99 * bu.FULL_SCALE) * 100)
-        peak_dbfs = 20 * np.log10(max(peak, 1.0) / bu.FULL_SCALE)
-        rms = float(np.sqrt(np.mean(np.abs(chan) ** 2)))
-        return peak_dbfs, clip_pct, rms
-
     def _rms_dbfs(self, n=None):
         ch0, ch1 = bu.capture_samples(self.sdr, n or self.cfg.buffer_size)
         r0 = float(np.sqrt(np.mean(np.abs(ch0) ** 2)))
@@ -1274,43 +1259,37 @@ class CalibrationWorker(threading.Thread):
         """
         while True:
             self.step("gains", "running")
-            self.log("\nAuto-tuning gain on both channels (target peak -6..-3 dBFS, no clipping)...")
+            self.log("\nAuto-tuning gain on both channels (worst-case peak over ~2 s in -6..-3 dBFS, "
+                     "no clipping)...")
             g0, g1 = self.cfg.gain0, self.cfg.gain1
             settled = False
 
             for attempt in range(1, 9):
                 self._check_abort()
                 g0, g1 = self._set_gains(g0, g1)
-                ch0, ch1 = bu.capture_samples(self.sdr, self.cfg.buffer_size)
-                s0 = self._channel_stats(ch0)
-                s1 = self._channel_stats(ch1)
-                self.live(f"attempt {attempt}:  chan0 {g0:5.1f} dB -> {s0[0]:+6.1f} dBFS "
-                          f"({s0[1]:.2f}% clip)   chan1 {g1:5.1f} dB -> {s1[0]:+6.1f} dBFS "
-                          f"({s1[1]:.2f}% clip)")
+                # Worst case over a few seconds: the illuminator's power swings
+                # (10-18 dB at the 2026-09-30 site), and a gain tuned in a quiet
+                # 13 ms moment clips at the loud ones. Shared with `gains`.
+                (l0, l1), _ = bu.level_survey(self.sdr, self.cfg.buffer_size)
+                self.live(f"attempt {attempt}:  chan0 {g0:5.1f} dB -> {l0['peak_dbfs']:+6.1f} dBFS "
+                          f"({l0['clip_pct']:.2f}% clip)   chan1 {g1:5.1f} dB -> "
+                          f"{l1['peak_dbfs']:+6.1f} dBFS ({l1['clip_pct']:.2f}% clip)   "
+                          f"swing {max(l0['swing_db'], l1['swing_db']):.0f} dB")
 
-                ok = all(-6.5 <= s[0] <= -2.5 and s[1] == 0 for s in (s0, s1))
-                if ok:
+                if bu.in_gain_window(l0) and bu.in_gain_window(l1):
                     settled = True
                     break
-
-                new = []
-                for g, (peak_dbfs, clip_pct, _rms) in ((g0, s0), (g1, s1)):
-                    if clip_pct > 0:
-                        # Peak reads ~0 dBFS when clipped, so the usual correction
-                        # under-shoots badly: 15.7% clipping on 2026-09-19 would
-                        # have asked for only -4.5 dB. Back off decisively instead.
-                        new.append(g - max(6.0, 2.0 * clip_pct))
-                    else:
-                        new.append(g + (-4.5 - peak_dbfs))
-                g0, g1 = new
+                g0, g1 = bu.recommend_gain(g0, l0), bu.recommend_gain(g1, l1)
 
             self.live("")
             g0, g1 = self._set_gains(g0, g1)
             self.results["gain0"], self.results["gain1"] = g0, g1
-            ch0, ch1 = bu.capture_samples(self.sdr, self.cfg.buffer_size)
-            s0, s1 = self._channel_stats(ch0), self._channel_stats(ch1)
-            self.log(f"chan0: {g0:.1f} dB -> peak {s0[0]:+.1f} dBFS, {s0[1]:.2f}% clipping")
-            self.log(f"chan1: {g1:.1f} dB -> peak {s1[0]:+.1f} dBFS, {s1[1]:.2f}% clipping")
+            (l0, l1), _ = bu.level_survey(self.sdr, self.cfg.buffer_size)
+            s0 = (l0["peak_dbfs"], l0["clip_pct"])
+            s1 = (l1["peak_dbfs"], l1["clip_pct"])
+            self.log(f"chan0: {g0:.1f} dB -> worst peak {s0[0]:+.1f} dBFS, {s0[1]:.2f}% clipping")
+            self.log(f"chan1: {g1:.1f} dB -> worst peak {s1[0]:+.1f} dBFS, {s1[1]:.2f}% clipping "
+                     f"(illuminator swing {max(l0['swing_db'], l1['swing_db']):.1f} dB)")
 
             if settled:
                 self.step("gains", "done", f"{g0:.1f} / {g1:.1f} dB")

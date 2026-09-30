@@ -1085,6 +1085,75 @@ def cmd_sweep(args):
 
 
 # =============================================================================
+# Level survey -- shared by `gains`, the GUI Gains panel and the wizard
+# =============================================================================
+#
+# One buffer is 13 ms. On 2026-09-30 the site's tower swung 10-18 dB in RMS
+# within seconds (LTE load), so gains judged on one buffer landed in a quiet
+# moment and clipped at the loud ones -- `gains` recommended +12.7 dB on a
+# channel whose worst-case peak was already -5 dBFS. The survey spreads
+# captures over a few seconds and judges the WORST-CASE peak and ANY clipping.
+
+LEVEL_SURVEY_CAPTURES = 10
+LEVEL_SURVEY_SPACING_S = 0.25
+GAIN_TARGET_PEAK_DBFS = -4.5          # middle of the -6..-3 dBFS window
+
+
+def channel_levels(chan):
+    """(peak_counts, clip_pct, rms_counts) of one capture. I and Q are two
+    independent ADC rails, so peak and clipping pool both."""
+    rails = np.abs(np.concatenate([np.asarray(chan).real, np.asarray(chan).imag]))
+    return (float(rails.max()), float(np.mean(rails >= 0.99 * FULL_SCALE) * 100),
+            float(np.sqrt(np.mean(np.abs(chan) ** 2))))
+
+
+def level_survey(sdr, n_samples, captures=LEVEL_SURVEY_CAPTURES, spacing_s=LEVEL_SURVEY_SPACING_S):
+    """Levels over ~captures x spacing_s seconds, per channel.
+
+    Returns (levels, last) -- levels: two dicts (chan0, chan1) with the
+    worst-case peak, the largest clip %, and the RMS range (the illuminator's
+    swing); last: the final (ch0, ch1) capture, for histograms.
+    """
+    per = ([], [])
+    last = None
+    for k in range(captures):
+        if k and spacing_s > 0:
+            time.sleep(spacing_s)
+        last = capture_samples(sdr, n_samples)
+        for i in (0, 1):
+            per[i].append(channel_levels(last[i]))
+    out = []
+    for i in (0, 1):
+        peaks, clips, rmss = zip(*per[i])
+        peak = max(peaks)
+        rms_db = [20 * np.log10(max(r, 1e-3) / FULL_SCALE) for r in rmss]
+        out.append({
+            "peak_counts": peak,
+            "peak_dbfs": 20 * np.log10(max(peak, 1.0) / FULL_SCALE),
+            "clip_pct": max(clips),
+            "rms_counts": float(np.median(rmss)),
+            "rms_dbfs_min": float(min(rms_db)), "rms_dbfs_max": float(max(rms_db)),
+            "swing_db": float(max(rms_db) - min(rms_db)),
+            "captures": captures, "span_s": (captures - 1) * spacing_s,
+        })
+    return out, last
+
+
+def recommend_gain(gain_db, lv):
+    """Gain that puts the WORST-CASE peak at GAIN_TARGET_PEAK_DBFS. A clipped
+    channel's peak reads ~0 dBFS whatever the overload, so it backs off
+    decisively instead (15.7 % clipping on 2026-09-19 would otherwise have
+    asked for only -4.5 dB)."""
+    if lv["clip_pct"] > 0:
+        return gain_db - max(6.0, 2.0 * lv["clip_pct"])
+    return gain_db + (GAIN_TARGET_PEAK_DBFS - lv["peak_dbfs"])
+
+
+def in_gain_window(lv):
+    return -6.5 <= lv["peak_dbfs"] <= -2.5 and lv["clip_pct"] == 0
+
+
+# =============================================================================
 # Mode 2: gains
 # =============================================================================
 
@@ -1097,39 +1166,27 @@ def cmd_gains(args):
     cfg = configure_rx(sdr, args.sample_rate, args.rf_bandwidth, args.lo,
                        args.gain0, args.gain1, roles=roles)
 
-    ch0, ch1 = capture_samples(sdr, args.buffer_size)
+    print(f"\nSurveying levels over ~{(LEVEL_SURVEY_CAPTURES - 1) * LEVEL_SURVEY_SPACING_S:.1f} s "
+          f"({LEVEL_SURVEY_CAPTURES} captures) -- the illuminator's power varies, and the gain "
+          "must hold at its LOUDEST moment:")
+    levels, (ch0, ch1) = level_survey(sdr, args.buffer_size)
 
-    def stats(chan, name, requested_gain_db):
-        # I and Q are two independent 12-bit ADC rails; either one clipping
-        # independently is a real clipping event, so we pool both rails
-        # together for peak/clip statistics rather than looking at |I+jQ|.
-        rails = np.concatenate([chan.real, chan.imag])
-        peak = float(np.max(np.abs(rails)))
-        rms = float(np.sqrt(np.mean(chan.real ** 2 + chan.imag ** 2)))
-        clip_frac = float(np.mean(np.abs(rails) >= 0.99 * FULL_SCALE) * 100)
-        peak_dbfs = 20 * np.log10(max(peak, 1.0) / FULL_SCALE)
-        headroom_db = -peak_dbfs
-
-        target_mid_dbfs = -4.5  # midpoint of the requested -6..-3 dBFS window
-        rec_delta_db = target_mid_dbfs - peak_dbfs
-        rec_gain_db = requested_gain_db + rec_delta_db
-
-        print(f"  [{name:22s}] peak={peak:7.0f} cts ({peak_dbfs:+6.1f} dBFS)  "
-              f"rms={rms:7.1f} cts  clip%={clip_frac:6.3f}%  headroom={headroom_db:5.1f} dB")
+    def report(lv, name, requested_gain_db):
+        rec_gain_db = recommend_gain(requested_gain_db, lv)
+        rec_delta_db = rec_gain_db - requested_gain_db
+        print(f"  [{name:22s}] worst peak={lv['peak_counts']:7.0f} cts ({lv['peak_dbfs']:+6.1f} dBFS)  "
+              f"rms {lv['rms_dbfs_min']:+.1f}..{lv['rms_dbfs_max']:+.1f} dBFS (swing "
+              f"{lv['swing_db']:.1f} dB)  clip%={lv['clip_pct']:6.3f}%")
         direction = "reduce" if rec_delta_db < 0 else "increase"
         print(f"  [{name:22s}] recommend: {direction} rx_hardwaregain by "
               f"{abs(rec_delta_db):.1f} dB -> try {rec_gain_db:.1f} dB "
-              "(target peak -6..-3 dBFS)")
-        return {
-            "peak_counts": peak, "peak_dbfs": peak_dbfs, "rms_counts": rms,
-            "clip_pct": clip_frac, "headroom_db": headroom_db,
-            "recommended_gain_db": rec_gain_db,
-        }
+              "(worst-case peak -6..-3 dBFS)")
+        return dict(lv, headroom_db=-lv["peak_dbfs"], recommended_gain_db=rec_gain_db)
 
     name0 = f"chan0 ({roles.label(0)})"
     name1 = f"chan1 ({roles.label(1)})"
-    r0 = stats(ch0, name0, cfg["rx_hardwaregain_chan0_db"])
-    r1 = stats(ch1, name1, cfg["rx_hardwaregain_chan1_db"])
+    r0 = report(levels[0], name0, cfg["rx_hardwaregain_chan0_db"])
+    r1 = report(levels[1], name1, cfg["rx_hardwaregain_chan1_db"])
 
     # Clipping is not a "tune it later" problem: it is a hard nonlinearity that
     # injects spurious correlation BETWEEN the channels, which is precisely the
@@ -1145,9 +1202,9 @@ def cmd_gains(args):
 
     rec = {"gain0": round(float(r0["recommended_gain_db"]), 1),
            "gain1": round(float(r1["recommended_gain_db"]), 1)}
-    in_window = all(-6.5 <= r["peak_dbfs"] <= -2.5 and r["clip_pct"] == 0 for r in (r0, r1))
+    in_window = all(in_gain_window(r) for r in (r0, r1))
     if in_window:
-        print("\n  Both channels are in the target window with no clipping.")
+        print("\n  Both channels are in the target window with no clipping, at the loudest moment.")
         save_session(args.outdir, {"gain0": float(args.gain0), "gain1": float(args.gain1),
                                    "lo": float(cfg["lo_hz"]),
                                    "channel_roles": roles.to_dict(),
@@ -1155,8 +1212,8 @@ def cmd_gains(args):
     else:
         print("\n  Not yet in the target window. Re-run with:")
         print(f"    python3 bring_up.py gains --gain0 {rec['gain0']} --gain1 {rec['gain1']}")
-        print("  (repeat until both channels read -6..-3 dBFS with 0% clipping; the settings "
-              "are saved to the session file automatically once they are.)")
+        print("  (repeat until both channels' worst-case peaks read -6..-3 dBFS with 0% clipping; "
+              "the settings are saved to the session file automatically once they are.)")
 
     print()
     print("Plain language: full scale on this 12-bit ADC is +/-2047 counts. Target peaks "
