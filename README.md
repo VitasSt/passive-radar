@@ -279,6 +279,17 @@ The chosen board is saved in `captures/session.json`, and the CLI and
 0-76 dB in 1 dB steps, a different scale from the LibreSDR's). The tools warn
 loudly when session.json's gains/roles were measured on the other board.
 
+**Gains:** `gains` (and the wizard) now judge the worst-case peak over ~2.3 s,
+not one 13 ms buffer -- the 2026-09-30 tower swung 10-18 dB within seconds.
+
+**`analyze --short-range` prints two GO/NO-GOs:** the old one *predicted* from
+the reference's skirt, and a *measured* one -- the sensitivity each delay bin
+loses to the residual skirt in the cancelled surveillance. Trust the measured
+one, especially for a shielded or separated surveillance antenna. It also
+prints **MULTI-TARGET CHAINS**: cells that persist across consecutive frames
+with car-like kinematics, which the single-peak tracker misses when several
+cars are present.
+
 **Antenna ports:** reference on the port labelled **RX1**, surveillance on
 **RX2** (measured 2026-09-30: RX2 = chan0, RX1 = chan1 -- the same roles as
 the LibreSDR). Not the TX/RX ports.

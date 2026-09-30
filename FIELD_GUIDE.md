@@ -77,8 +77,10 @@ The question today: do the new antennas improve clutter cancellation?
              Take 3 bursts (5 s each).
 2. GO/NO-GO  in Terminal (takes about a minute, no radio needed):
                python3 bring_up.py analyze captures/burst_baseline_<time> --short-range
-             Write down the "short by N dB" (48.4 dB on 2026-09-28). Compare it
-             only at the default frame length: it changes with --frame-samples.
+             Write down the MEASURED GO/NO-GO line (sensitivity lost per bin);
+             the "predicted" one is pessimistic for a shielded antenna. Compare
+             only at the default frame length. MULTI-TARGET CHAINS = candidate
+             cars (several at once).
 3. car       drive AWAY from the tower's direction (backscatter). Both
              directions, 20 / 30 / 50 km/h. Each pass: note = speed and
              direction, Cmd+I, Cmd+B, Cmd+O.
