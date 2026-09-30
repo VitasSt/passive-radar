@@ -406,6 +406,133 @@ def coherence_verdict(coh):
 
 
 # =============================================================================
+# Receiver phase stability -- the hardware half of the coherence gate
+# =============================================================================
+
+PHASE_DRIFT_LIMIT_DEG_S = 1.0
+PHASE_WANDER_LIMIT_DEG = 5.0
+
+
+@dataclasses.dataclass
+class PhaseStability:
+    """Block phase of ch0*conj(ch1) over a capture: does the pair share a clock?"""
+    block: int
+    n_blocks: int
+    n_confident: int
+    drift_deg_s: float          # robust: weighted phase increments, no unwrapping
+    residual_deg: float         # ROBUST scatter (1.4826 x MAD) -- what the verdict uses
+    residual_std_deg: float     # plain std of the same residuals, for comparison
+    outlier_fraction: float     # confident blocks > 3 robust sigmas from the fit
+    mean_offset_deg: float      # fixed inter-channel phase (calibrates out)
+    t_s: np.ndarray             # block centre times, all blocks
+    phase_deg: np.ndarray       # wrapped block phase, all blocks
+    confident: np.ndarray       # bool, blocks used
+    residual_all_deg: np.ndarray  # residual about the drift line, all blocks
+
+    def verdict(self, drift_limit=PHASE_DRIFT_LIMIT_DEG_S, wander_limit=PHASE_WANDER_LIMIT_DEG):
+        """(ok, drift_ok, wander_ok)."""
+        drift_ok = abs(self.drift_deg_s) < drift_limit
+        wander_ok = self.residual_deg < wander_limit
+        return drift_ok and wander_ok, drift_ok, wander_ok
+
+    def fit_deg(self, t):
+        """The fitted phase line, wrapped, at times t -- for plotting."""
+        return self.mean_offset_deg + self.drift_deg_s * (np.asarray(t) - self._t0)
+
+    _t0: float = 0.0
+
+
+def phase_stability(ch0, ch1, fs, block=4096, min_rel_mag=0.4):
+    """Drift and wander of the inter-channel phase, robust to weak blocks.
+
+    Replaces three copies of an older estimator (the CLI gate, the GUI panel,
+    the wizard) that unwrapped the phase across ALL blocks and fitted a line
+    by least squares. Measured on 2026-09-30 (B210, both antennas at a tower
+    whose power swings 10-18 dB): one noisy block between two good ones makes
+    np.unwrap insert a false 2*pi jump, and a handful of weak blocks dominate a
+    plain std -- the gate printed -19.8 deg/s / 12.7 deg on a receiver whose
+    phase held +0.1 deg/s over 20 s.
+
+    Here instead:
+      * drift = the frequency at which the confident block phasors add up
+        most coherently (FFT peak + fine search) -- strong blocks count most,
+        noise spreads out, and nothing is unwrapped
+      * de-rotate by it, take the weighted mean phase, and measure each
+        block's residual as a WRAPPED angle about that line (no unwrap)
+      * residual_deg = 1.4826 x MAD (robust), residual_std_deg = plain std,
+        both reported; the drift is refined by least squares over all
+        confident blocks (on wrapped residuals, so no unwrap errors)
+    Blocks below min_rel_mag x the median magnitude are dropped as before
+    (LTE's own low-power moments).
+    """
+    ch0 = np.asarray(ch0)
+    ch1 = np.asarray(ch1)
+    n_blocks = min(len(ch0), len(ch1)) // block
+    if n_blocks < 4:
+        raise ValueError(f"only {n_blocks} blocks of {block} samples")
+    m = np.mean(ch0[:n_blocks * block].reshape(n_blocks, block).astype(np.complex128)
+                * np.conj(ch1[:n_blocks * block].reshape(n_blocks, block)), axis=1)
+    mag = np.abs(m)
+    confident = mag >= min_rel_mag * np.median(mag)
+    n_conf = int(confident.sum())
+    t = (np.arange(n_blocks) + 0.5) * block / fs
+    if n_conf < 4:
+        raise ValueError(f"only {n_conf}/{n_blocks} blocks had a confident phase estimate")
+    dt = block / fs
+    t0 = float(np.mean(t[confident]))
+    # Drift = the frequency at which the confident block phasors add up most
+    # coherently (ML estimate of a tone in noise): an FFT peak, then a fine
+    # search. The uncorrelated part of the cross product spreads across all
+    # frequencies and cannot bias it. (A phase-INCREMENT estimator, tried
+    # first, was pulled to -1500..-3800 deg/s at coherence ~0.6 by
+    # block-to-block correlated noise; real indoor B210 captures, 2026-09-30.)
+    mc = np.where(confident, m, 0.0)
+    nfft = _next_pow2(8 * n_blocks)
+    spec = np.abs(np.fft.fft(mc, nfft))
+    freqs = np.fft.fftfreq(nfft, dt)
+    f0 = float(freqs[int(np.argmax(spec))])
+    step = 1.0 / (nfft * dt)
+    grid = f0 + np.linspace(-step, step, 201)
+    tt = t - t0
+    power = np.abs(np.exp(-2j * np.pi * np.outer(grid, tt)) @ mc)
+    omega = 2 * np.pi * float(grid[int(np.argmax(power))])      # rad/s
+    rot = m * np.exp(-1j * omega * (t - t0))
+    phi0 = float(np.angle(np.sum(rot[confident])))
+    r = np.angle(rot * np.exp(-1j * phi0))               # wrapped residual, rad
+    rc = r[confident]
+    mad = 1.4826 * float(np.median(np.abs(rc - np.median(rc))))
+    # Refine the drift over ALL confident blocks on the wrapped residuals
+    # (small after the coherent estimate, so nothing to mis-unwrap), by Huber
+    # regression: every block counts, but one far off the line pulls with
+    # capped force. Plain least squares let 5 % transient blocks tilt the line
+    # past 1 deg/s (self-test); cutting "outliers" outright shifted a 0.5 s
+    # 09-19 LibreSDR capture's drift by ~1 deg/s. Huber sits between the two.
+    tc = t[confident] - t0
+    for _ in range(4):
+        k = 1.345 * max(mad, 1e-6)
+        w = np.minimum(1.0, k / np.maximum(np.abs(rc), 1e-12))
+        corr, off = np.polyfit(tc, rc, 1, w=np.sqrt(w))
+        omega += float(corr)
+        phi0 += float(off)
+        r = np.angle(m * np.exp(-1j * (omega * (t - t0) + phi0)))
+        rc = r[confident]
+        mad = 1.4826 * float(np.median(np.abs(rc - np.median(rc))))
+    off_deg = float(np.degrees(phi0))
+    off_deg = (off_deg + 180.0) % 360.0 - 180.0
+    res = PhaseStability(
+        block=block, n_blocks=n_blocks, n_confident=n_conf,
+        drift_deg_s=float(np.degrees(omega)),
+        residual_deg=float(np.degrees(mad)),
+        residual_std_deg=float(np.degrees(np.std(rc))),
+        outlier_fraction=float(np.mean(np.abs(rc) > 3 * max(mad, 1e-9))),
+        mean_offset_deg=off_deg,
+        t_s=t, phase_deg=np.degrees(np.angle(m)), confident=confident,
+        residual_all_deg=np.degrees(r))
+    res._t0 = t0
+    return res
+
+
+# =============================================================================
 # Direct-signal / clutter cancellation
 # =============================================================================
 
@@ -2063,6 +2190,56 @@ def run_self_tests(verbose=True):
     _VERBOSE = verbose
     if verbose:
         print("pcr_dsp self-tests")
+
+    # --- receiver phase stability (the hardware half of the coherence gate) ---
+    rng_ps = np.random.default_rng(11)
+    fs_ps, n_ps, blk = 1e6, 1_000_000, 1024
+    t_ps = np.arange(n_ps) / fs_ps
+    x = (rng_ps.standard_normal(n_ps) + 1j * rng_ps.standard_normal(n_ps)) / np.sqrt(2)
+
+    def noise(scale):
+        return scale * (rng_ps.standard_normal(n_ps) + 1j * rng_ps.standard_normal(n_ps)) / np.sqrt(2)
+
+    ch1 = x + noise(0.1)
+    ch0 = x * np.exp(1j * (np.radians(40.0) + np.radians(0.3) * t_ps)) + noise(0.1)
+    ps = phase_stability(ch0, ch1, fs_ps, blk)
+    _check("phase_stability: coherent pair, 0.3 deg/s drift recovered and PASSes",
+           abs(ps.drift_deg_s - 0.3) < 0.15 and ps.residual_deg < 1.0 and ps.verdict()[0]
+           and abs(ps.mean_offset_deg - 40.0) < 2.0,
+           f"{ps.drift_deg_s:+.3f} deg/s, {ps.residual_deg:.2f} deg, offset {ps.mean_offset_deg:+.1f}")
+    # The 2026-09-30 field case: a few blocks (5 %) carry a transient that the
+    # two antennas see with a different relative phase. They pass the
+    # confidence cut, and they inflate a plain std past 5 deg on a receiver
+    # whose phase is steady; the robust scatter is not moved.
+    nb = n_ps // blk
+    weak = rng_ps.choice(nb, size=nb // 20, replace=False)
+    ch0w, ch1w = ch0.copy(), ch1.copy()
+    for b in weak:
+        sl = slice(b * blk, (b + 1) * blk)
+        y = noise(1.0)[:blk]
+        ch0w[sl] += y * np.exp(1j * rng_ps.uniform(-np.pi, np.pi))
+        ch1w[sl] += y
+    ps = phase_stability(ch0w, ch1w, fs_ps, blk)
+    _check("phase_stability: weak blocks inflate the plain std, not the robust scatter (PASS)",
+           ps.residual_std_deg > 5.0 and ps.residual_deg < 2.0 and ps.verdict()[0],
+           f"std {ps.residual_std_deg:.1f} deg vs robust {ps.residual_deg:.2f} deg")
+    # The unwrap trap: pure-noise blocks between good ones. The old estimator
+    # unwrapped across them and could book a false 360 deg jump as drift.
+    ch0u, ch1u = ch0.copy(), ch1.copy()
+    for b in range(5, nb, 37):
+        sl = slice(b * blk, (b + 1) * blk)
+        ch0u[sl], ch1u[sl] = noise(0.05)[:blk], noise(0.05)[:blk]
+    ps = phase_stability(ch0u, ch1u, fs_ps, blk)
+    _check("phase_stability: noise-only blocks between good ones do not create drift",
+           abs(ps.drift_deg_s - 0.3) < 0.15 and ps.verdict()[0],
+           f"{ps.drift_deg_s:+.3f} deg/s ({ps.n_confident}/{ps.n_blocks} confident)")
+    ch0d = x * np.exp(1j * np.radians(30.0) * t_ps) + noise(0.1)
+    ps = phase_stability(ch0d, ch1, fs_ps, blk)
+    _check("phase_stability: a real 30 deg/s inter-channel drift FAILs, measured right",
+           abs(ps.drift_deg_s - 30.0) < 0.5 and not ps.verdict()[0], f"{ps.drift_deg_s:+.2f} deg/s")
+    ps = phase_stability(noise(1.0), noise(1.0), fs_ps, blk)
+    _check("phase_stability: uncorrelated channels FAIL on wander",
+           ps.residual_deg > 20.0 and not ps.verdict()[0], f"{ps.residual_deg:.1f} deg")
 
     # --- channel roles -------------------------------------------------------
     r = ChannelRoles(ref_chan=1, surv_chan=0)

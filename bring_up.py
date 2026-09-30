@@ -1407,65 +1407,32 @@ def cmd_coherence(args):
         print(f"      {line}")
 
     # -------------------------------------------------------------------
-    # (b) Block phase vs. time: coherently average ch0*conj(ch1) within
-    # each block (removes the modulation's own phase noise/randomness,
-    # since we only care about the residual phase relationship between
-    # channels, not the signal's own phase), then look at how that
-    # residual phase evolves over the whole capture.
+    # (b)+(c) Block phase of ch0*conj(ch1) vs time: drift and wander.
+    # pcr_dsp.phase_stability (shared with the GUI panel and the wizard):
+    # coherent drift estimate + least squares on WRAPPED residuals (no
+    # unwrap, which a single noisy block used to break), low-SNR blocks
+    # dropped as before, and the wander judged on a ROBUST (MAD) scatter --
+    # on 2026-09-30 eight weak blocks of 159 turned a 1.98 deg board into a
+    # 7.9 deg "FAIL". The plain std is still printed beside it.
     # -------------------------------------------------------------------
     block = args.block_size
-    n_blocks = len(ch0) // block
-    if n_blocks < 4:
+    try:
+        ps = dsp.phase_stability(ch0, ch1, fs, block)
+    except ValueError as e:
         raise BringUpError(
-            f"Only {n_blocks} blocks of {block} samples fit in a "
-            f"{args.duration}s capture -- increase --duration or decrease --block-size."
-        )
-    ch0b = ch0[: n_blocks * block].reshape(n_blocks, block)
-    ch1b = ch1[: n_blocks * block].reshape(n_blocks, block)
-    cross = ch0b * np.conj(ch1b)
-    cross_mean = np.mean(cross, axis=1)
-    block_phase = np.angle(cross_mean)  # radians, one value per block
-    block_mag = np.abs(cross_mean)      # confidence of that phase estimate
-    t_blocks = (np.arange(n_blocks) + 0.5) * block / fs
-
-    # LTE's own scheduling (subframe gaps, low-power resource blocks, sync
-    # bursts) means received SNR briefly dips within some blocks even with
-    # a perfectly coherent receiver. When |mean(ch0*conj(ch1))| is small,
-    # its angle is dominated by receiver noise, not the true channel-to-
-    # channel phase relationship -- an essentially random number. Fitting a
-    # line through those low-confidence blocks alongside the good ones
-    # makes noise-driven outliers masquerade as "drift". So: drop blocks
-    # whose cross magnitude sits well below the population's typical level
-    # (i.e. clearly a low-SNR moment) before fitting, and report how many
-    # were kept -- if most of the capture had to be dropped, that itself is
-    # a signal something's wrong (not just LTE's normal duty cycle).
-    mag_threshold = 0.4 * np.median(block_mag)
-    confident = block_mag >= mag_threshold
-    n_confident = int(np.sum(confident))
-    if n_confident < 4:
-        raise BringUpError(
-            f"Only {n_confident}/{n_blocks} blocks had a confident phase estimate "
-            "(cross magnitude too low almost everywhere) -- SNR is too low on one "
-            "or both channels for this check to mean anything. Rerun 'gains' mode."
-        )
-
-    # (c) Fit a line to unwrapped phase vs. time, using only confident blocks.
-    unwrapped_all = np.unwrap(block_phase)
-    t_conf = t_blocks[confident]
-    unwrapped_conf = unwrapped_all[confident]
-    slope, intercept = np.polyfit(t_conf, unwrapped_conf, 1)
-    fit = slope * t_conf + intercept
-    residual = unwrapped_conf - fit
-    drift_deg_s = float(np.degrees(slope))
-    residual_std_deg = float(np.degrees(np.std(residual)))
-    mean_offset_deg = float(np.degrees(np.mean(unwrapped_conf)) % 360)
-    if mean_offset_deg > 180:
-        mean_offset_deg -= 360
+            f"Phase-stability check impossible: {e} -- increase --duration / decrease "
+            "--block-size, or the SNR is too low on one or both channels (rerun 'gains').")
+    n_blocks, n_confident = ps.n_blocks, ps.n_confident
+    drift_deg_s = ps.drift_deg_s
+    residual_std_deg = ps.residual_deg          # the verdict uses the robust scatter
+    mean_offset_deg = ps.mean_offset_deg
 
     print(f"\n(b)+(c) Block phase of ch0*conj(ch1), {block}-sample blocks, "
           f"{n_confident}/{n_blocks} confident (rest dropped as low-SNR moments):")
     print(f"    fitted drift      = {drift_deg_s:+.4f} deg/s")
-    print(f"    residual std      = {residual_std_deg:.3f} deg about the fit")
+    print(f"    residual (robust) = {ps.residual_deg:.3f} deg about the fit  "
+          f"(plain std {ps.residual_std_deg:.2f} deg; {100 * ps.outlier_fraction:.1f}% of blocks "
+          "> 3 sigma)")
     print(f"    mean phase offset = {mean_offset_deg:+.2f} deg (a fixed offset is fine; calibrates out)")
 
     drift_ok = abs(drift_deg_s) < args.drift_threshold_deg_per_s
@@ -1506,7 +1473,7 @@ def cmd_coherence(args):
                   "bug, an accidental second LO/context somewhere upstream, or a channel-"
                   "mapping error in how these two streams were captured.")
         if not wander_ok:
-            print(f"  PHASE WANDER: residual std {residual_std_deg:.2f} deg exceeds the "
+            print(f"  PHASE WANDER: robust residual {residual_std_deg:.2f} deg exceeds the "
                   f"{args.phase_std_threshold_deg:.2f} deg threshold even after dropping "
                   f"low-SNR blocks (already excluded {n_blocks - n_confident} of {n_blocks} as "
                   "low-confidence). Remaining wander among the confident blocks suggests: low "
@@ -1516,16 +1483,19 @@ def cmd_coherence(args):
     print("=" * 70)
 
     fig, axes = plt.subplots(2, 1, figsize=(10, 7), sharex=True)
-    axes[0].plot(t_blocks[confident], np.degrees(block_phase[confident]), ".", ms=3, alpha=0.6, color="tab:blue", label="confident")
-    axes[0].plot(t_blocks[~confident], np.degrees(block_phase[~confident]), ".", ms=3, alpha=0.3, color="lightgray", label="low-SNR (excluded)")
+    c = ps.confident
+    axes[0].plot(ps.t_s[c], ps.phase_deg[c], ".", ms=3, alpha=0.6, color="tab:blue", label="confident")
+    axes[0].plot(ps.t_s[~c], ps.phase_deg[~c], ".", ms=3, alpha=0.3, color="lightgray", label="low-SNR (excluded)")
     axes[0].set_ylabel("phase (deg, wrapped)")
     axes[0].set_title("ch0 * conj(ch1) phase per block")
     axes[0].legend(fontsize=8)
-    axes[1].plot(t_conf, np.degrees(unwrapped_conf), ".", ms=3, alpha=0.6, color="tab:blue", label="unwrapped phase (confident blocks)")
-    axes[1].plot(t_conf, np.degrees(fit), "r-", lw=1.5,
-                 label=f"fit: {drift_deg_s:+.4f} deg/s, std {residual_std_deg:.2f} deg")
+    axes[1].plot(ps.t_s[c], ps.residual_all_deg[c], ".", ms=3, alpha=0.6, color="tab:blue",
+                 label="residual about the drift line (confident blocks)")
+    axes[1].axhline(0, color="r", lw=1.5,
+                    label=f"drift {drift_deg_s:+.4f} deg/s; robust scatter {ps.residual_deg:.2f} deg "
+                          f"(std {ps.residual_std_deg:.2f})")
     axes[1].set_xlabel("time (s)")
-    axes[1].set_ylabel("phase (deg, unwrapped)")
+    axes[1].set_ylabel("residual phase (deg)")
     axes[1].legend(fontsize=8)
     fig.suptitle("Coherence check: " + ("PASS" if verdict else "FAIL"))
     fig.tight_layout()
@@ -1552,6 +1522,10 @@ def cmd_coherence(args):
             "n_confident_blocks": n_confident,
             "drift_deg_per_s": drift_deg_s,
             "residual_std_deg": residual_std_deg,
+            "residual_robust_deg": ps.residual_deg,
+            "residual_plain_std_deg": ps.residual_std_deg,
+            "residual_outlier_fraction": ps.outlier_fraction,
+            "phase_estimator": "pcr_dsp.phase_stability (robust, 2026-10)",
             "mean_offset_deg": mean_offset_deg,
             "drift_threshold_deg_per_s": args.drift_threshold_deg_per_s,
             "phase_std_threshold_deg": args.phase_std_threshold_deg,

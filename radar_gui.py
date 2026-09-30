@@ -952,54 +952,26 @@ class CoherencePanel(DiagPanelBase):
         peak_lag = int(lags[peak_idx])
         peak_mag = float(xc_norm[peak_idx])
 
-        block = p["block_size"]
-        n_blocks = len(ch0) // block
-        if n_blocks < 4:
-            raise bu.BringUpError(f"Only {n_blocks} blocks -- increase duration or decrease block size.")
-        ch0b = ch0[: n_blocks * block].reshape(n_blocks, block)
-        ch1b = ch1[: n_blocks * block].reshape(n_blocks, block)
-        cross_mean = np.mean(ch0b * np.conj(ch1b), axis=1)
-        block_phase = np.angle(cross_mean)
-        block_mag = np.abs(cross_mean)
-        t_blocks = (np.arange(n_blocks) + 0.5) * block / fs
-
-        # LTE's own scheduling causes brief real SNR dips even on a
-        # perfectly coherent receiver; a low cross-magnitude block's phase
-        # is noise, not signal, and drags the fit around if left in -- see
-        # bring_up.py's cmd_coherence for the full rationale.
-        mag_threshold = 0.4 * np.median(block_mag)
-        confident = block_mag >= mag_threshold
-        n_confident = int(np.sum(confident))
-        if n_confident < 4:
-            raise bu.BringUpError(
-                f"Only {n_confident}/{n_blocks} blocks had a confident phase estimate -- "
-                "SNR too low for this check to mean anything. Check Gains first."
-            )
-
-        unwrapped_all = np.unwrap(block_phase)
-        t_conf = t_blocks[confident]
-        unwrapped_conf = unwrapped_all[confident]
-        slope, intercept = np.polyfit(t_conf, unwrapped_conf, 1)
-        fit = slope * t_conf + intercept
-        residual = unwrapped_conf - fit
-        drift_deg_s = float(np.degrees(slope))
-        residual_std_deg = float(np.degrees(np.std(residual)))
-        mean_offset_deg = float(np.degrees(np.mean(unwrapped_conf)) % 360)
-        if mean_offset_deg > 180:
-            mean_offset_deg -= 360
-
-        drift_ok = abs(drift_deg_s) < p["drift_threshold"]
-        wander_ok = residual_std_deg < p["std_threshold"]
-        verdict = drift_ok and wander_ok
+        # Shared with the CLI gate and the wizard: robust drift + scatter,
+        # no unwrapping (see pcr_dsp.phase_stability for why).
+        try:
+            ps = dsp.phase_stability(ch0, ch1, fs, p["block_size"])
+        except ValueError as e:
+            raise bu.BringUpError(f"Phase check impossible: {e} -- increase duration, decrease "
+                                  "block size, or check Gains (SNR too low).")
+        drift_deg_s = ps.drift_deg_s
+        residual_std_deg = ps.residual_deg
+        mean_offset_deg = ps.mean_offset_deg
+        verdict, drift_ok, wander_ok = ps.verdict(p["drift_threshold"], p["std_threshold"])
 
         self.fig.clear()
         ax = self.fig.add_subplot(111)
-        ax.plot(t_blocks[confident], np.degrees(unwrapped_all[confident]), ".", ms=2, alpha=0.5,
-                color="tab:blue", label="confident")
-        ax.plot(t_blocks[~confident], np.degrees(unwrapped_all[~confident]), ".", ms=2, alpha=0.3,
-                color="lightgray", label="low-SNR (excluded)")
-        ax.plot(t_conf, np.degrees(fit), "r-", lw=1.5,
-                label=f"fit {drift_deg_s:+.3f} deg/s, std {residual_std_deg:.2f} deg")
+        c = ps.confident
+        ax.plot(ps.t_s[c], ps.residual_all_deg[c], ".", ms=2, alpha=0.5, color="tab:blue",
+                label="confident blocks, about the drift line")
+        ax.axhline(0, color="r", lw=1.5,
+                   label=f"drift {drift_deg_s:+.3f} deg/s, robust scatter {residual_std_deg:.2f} deg "
+                         f"(std {ps.residual_std_deg:.2f})")
         ax.set_xlabel("time (s)")
         ax.set_ylabel("phase (deg)")
         ax.set_title("PASS" if verdict else "FAIL")
@@ -1020,7 +992,8 @@ class CoherencePanel(DiagPanelBase):
             f"xcorr peak lag:   {peak_lag} samples",
             f"xcorr peak |r|:   {peak_mag:.4f}",
             f"phase drift:      {drift_deg_s:+.4f} deg/s (threshold {p['drift_threshold']:.2f})",
-            f"phase residual:   {residual_std_deg:.3f} deg  (threshold {p['std_threshold']:.2f})",
+            f"phase residual:   {residual_std_deg:.3f} deg robust  (threshold {p['std_threshold']:.2f}; "
+            f"plain std {ps.residual_std_deg:.2f})",
             f"mean offset:      {mean_offset_deg:+.2f} deg (fixed, calibrates out)",
             "",
             f"inter-channel coherence: {coh.value:.3f} at lag {coh.lag:+d}",
@@ -1053,6 +1026,8 @@ class CoherencePanel(DiagPanelBase):
                 "config": applied, "channel_roles": cfg.roles.to_dict(),
                 "xcorr_peak_lag_samples": peak_lag, "xcorr_peak_magnitude": peak_mag,
                 "drift_deg_per_s": drift_deg_s, "residual_std_deg": residual_std_deg,
+                "residual_plain_std_deg": ps.residual_std_deg,
+                "phase_estimator": "pcr_dsp.phase_stability (robust, 2026-10)",
                 "inter_channel_coherence": coh.value, "coherence_verdict": headline,
                 "coherence_go": bool(go),
                 "verdict": "PASS" if verdict else "FAIL",
@@ -1452,32 +1427,25 @@ class CalibrationWorker(threading.Thread):
             ch0, ch1 = bu.capture_samples(self.sdr, int(fs))
             ref, surv = roles.split(ch0, ch1)
 
-            block = 4096
-            n_blocks = len(ch0) // block
-            cross = np.mean(ch0[:n_blocks * block].reshape(n_blocks, block) *
-                            np.conj(ch1[:n_blocks * block].reshape(n_blocks, block)), axis=1)
-            block_mag = np.abs(cross)
-            confident = block_mag >= 0.4 * np.median(block_mag)
-            t = (np.arange(n_blocks) + 0.5) * block / fs
-            if confident.sum() < 4:
+            try:
+                ps = dsp.phase_stability(ch0, ch1, fs, 4096)
+            except ValueError:
                 self.step("phase", "failed", "SNR too low")
                 raise RuntimeError(
                     "Too few blocks had a confident phase estimate -- SNR is too low on one "
                     "or both channels for this check to mean anything. Re-run calibration; "
                     "if it repeats, one antenna is probably not receiving.")
-            unwrapped = np.unwrap(np.angle(cross))[confident]
-            slope, intercept = np.polyfit(t[confident], unwrapped, 1)
-            drift = float(np.degrees(slope))
-            resid = float(np.degrees(np.std(unwrapped - (slope * t[confident] + intercept))))
+            drift, resid = ps.drift_deg_s, ps.residual_deg     # robust scatter, see pcr_dsp
 
             coh = dsp.coherence(ref, surv, fs=fs)
             self.results["calibration_coherence"] = coh.value
             self.results["drift_deg_s"] = drift
             self.results["residual_deg"] = resid
-            self.log(f"    drift {drift:+.4f} deg/s (limit 1.0), residual {resid:.2f} deg (limit 5.0)")
+            self.log(f"    drift {drift:+.4f} deg/s (limit 1.0), residual {resid:.2f} deg robust "
+                     f"(limit 5.0; plain std {ps.residual_std_deg:.2f})")
             self.log(f"    inter-channel coherence in this geometry: {coh.value:.3f}")
 
-            if abs(drift) < 1.0 and resid < 5.0:
+            if ps.verdict()[0]:
                 self.step("phase", "done", f"{drift:+.3f} deg/s, {resid:.1f} deg")
                 self.log("    PASS -- the two RX chains share one LO and one sample clock.")
                 return
