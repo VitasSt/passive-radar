@@ -2360,6 +2360,14 @@ def cmd_analyze(args):
     # --- self-ambiguity, once per capture ---------------------------------
     ch0, ch1, _ = dsp.load_capture(args.capture, max_samples=frame)
     ref, surv = roles.split(ch0, ch1)
+    cond_drift = None
+    if args.condition_ref:
+        # The self-ambiguity must describe the reference the CAF actually uses.
+        pr = dsp.periodic_reference_part(ref, fs)
+        print(f"\n{pr.describe()}")
+        if pr.applied:
+            ref = ref - pr.periodic
+            cond_drift = pr.drift_samples       # the board's clock offset: constant, reuse it
     print("\nReference-channel self-ambiguity (the illuminator correlating with itself):")
     self_amb = dsp.self_ambiguity(ref, fs, max_delay_samples=args.max_delay,
                                   max_doppler_hz=args.max_doppler)
@@ -2469,6 +2477,7 @@ def cmd_analyze(args):
     print(f"\nPer-frame chain (cancellation: {args.cancel}; SNR floor: {args.floor}, "
           f"threshold {args.snr_threshold:g} dB"
           + (f"; residual weighted 1/power per {args.weight_ms:g} ms" if args.weight_ms else "")
+          + ("; reference conditioned (10 ms-periodic part removed)" if args.condition_ref else "")
           + "):")
     print(f"  {'#':>3} {'t (s)':>7} {'coh':>6} {'cancel':>8} {'delay':>7} {'doppler':>9} "
           f"{'snr':>7}  track  kalman")
@@ -2488,7 +2497,11 @@ def cmd_analyze(args):
             mask_kwargs=mask_kwargs,
             floor=args.floor,
             weight_segment=int(round(args.weight_ms * 1e-3 * fs)),
+            condition_reference=args.condition_ref, conditioning_drift=cond_drift,
         )
+        if fr.conditioning is not None and fr.conditioning.applied:
+            ref = ref - fr.conditioning.periodic   # the skirt measurement uses the CAF's reference
+            cond_drift = fr.conditioning.drift_samples
         t_i = frame_times[i] if frame_times else i * frame / fs
         if not tbd_scaled:
             tbd.scale_to(fr.caf)          # smoothness limits from the real search span
@@ -2950,6 +2963,11 @@ def build_parser():
                           "since 2026-09-28), 'global' = one median for the whole map (old)")
     an.add_argument("--snr-threshold", type=float, default=None,
                      help="per-frame SNR a peak must exceed to count toward a track")
+    an.add_argument("--condition-ref", action="store_true",
+                     help="remove the reference's 10 ms-periodic LTE signal from the copy the CAF "
+                          "uses (ECA-B still models the full reference; pcr_dsp."
+                          "periodic_reference_part). Opt-in -- see CLAUDE.md for what it does "
+                          "and does not change on real captures")
     an.add_argument("--weight-ms", type=float, default=0.0,
                      help="weight the cancelled surveillance by 1/(its power) per this many ms "
                           "(0 = off, the default). Opt-in for POOR geometry: +1.5..3 dB where "

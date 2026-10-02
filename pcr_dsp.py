@@ -28,6 +28,7 @@ cross-ambiguity peak moves to NEGATIVE delay, where nothing looks for it.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import os
 from collections import deque
@@ -2395,6 +2396,136 @@ class FrameResult:
     caf: CafResult
     mask: MaskReport
     detection: Detection | None
+    conditioning: "PeriodicReference | None" = None
+
+
+# =============================================================================
+# Reference conditioning: remove the LTE signal that repeats every 10 ms
+# =============================================================================
+#
+# An LTE downlink repeats much of itself every 10 ms radio frame (reference
+# signals, sync signals, broadcast channels -- most of the signal at low
+# load). Measured 2026-10-02 on the B210: consecutive 10 ms periods of the
+# reference correlate 0.3-0.8 once the clock offset is removed, and the
+# periodic part is 4-9 dB below the reference's total power. That offset is
+# itself a finding: each period lands -0.433 samples early, i.e. the B210's
+# clock runs ~4.3 ppm off the tower's, identically across captures (a 10 MHz
+# or GPSDO reference would remove it).
+#
+# Subtracting the periodic part from the reference used for the CAF removes
+# what the periodic part alone correlates with. Opt-in (process_frame
+# condition_reference=True) -- measured on 2026-09-30/10-02 captures with the
+# drift-aligned fold it moved the k x 100 Hz lines and the self-ambiguity
+# (skirt, bins 14-18) by about 0-1 dB, cut bin 222 by 12 dB on one capture,
+# and cost an injected echo 0.5-1.3 dB (that version also subtracted each
+# period's own data; this one estimates leave-one-out).
+
+LTE_FRAME_S = 0.010
+
+
+@dataclasses.dataclass
+class PeriodicReference:
+    periodic: np.ndarray        # estimated 10 ms-periodic part (zeros if not applied)
+    applied: bool
+    drift_samples: float        # per period: + = each period arrives late
+    rho: float                  # median leave-one-out correlation, period vs the rest
+    n_periods: int
+    reason: str
+
+    def describe(self):
+        if not self.applied:
+            return f"reference conditioning skipped: {self.reason}"
+        return (f"reference conditioning: {self.n_periods} x 10 ms periods, drift "
+                f"{self.drift_samples:+.3f} samples/period, periodic correlation {self.rho:.2f}, "
+                f"periodic part {self.reason}")
+
+
+def _frac_shift(x, d):
+    """Delay x by d samples (fractional, circular, via FFT)."""
+    f = _sfft.fftfreq(len(x))
+    return _ifft(_fft(x) * np.exp(-2j * np.pi * f * d))
+
+
+def lte_period_drift(ref, period, span=5, max_lag=12):
+    """Samples by which each `period` lands late relative to the previous one
+    (the receiver's clock against the transmitter's), from the correlation
+    peak between ref and ref shifted by `span` periods, parabolically
+    interpolated, divided by span. Returns (drift, peak correlation)."""
+    ref = np.asarray(ref)
+    span = int(max(1, min(span, len(ref) // period - 1)))
+    x = ref[:len(ref) - span * period]
+    n = len(x)
+    g = max_lag + 1
+    if n <= 2 * g:
+        return 0.0, 0.0
+    a = x[g:n - g]
+    na = np.linalg.norm(a)
+    lags = np.arange(-max_lag, max_lag + 1)
+    c = np.array([abs(np.vdot(a, ref[span * period + g + lag:span * period + n - g + lag]))
+                  for lag in lags])
+    k = int(np.clip(np.argmax(c), 1, len(c) - 2))
+    y0, y1, y2 = c[k - 1], c[k], c[k + 1]
+    den = y0 - 2 * y1 + y2
+    frac = 0.5 * (y0 - y2) / den if den != 0 else 0.0
+    seg = ref[span * period + g + lags[k]:span * period + n - g + lags[k]]
+    rho = float(y1 / max(na * np.linalg.norm(seg), np.finfo(float).tiny))
+    return float((lags[k] + frac) / span), rho
+
+
+@functools.lru_cache(maxsize=4)
+def _drift_ramps(per, k, drift):
+    """exp(2 pi i f j drift) for every period j: the phase ramps that undo the
+    clock drift. Constant for a session, so cached (they are 2 M complex
+    exponentials per 200 ms frame)."""
+    f = _sfft.fftfreq(per)
+    return np.exp(2j * np.pi * f[None, :] * (np.arange(k)[:, None] * drift)).astype(np.complex64)
+
+
+def periodic_reference_part(ref, fs, min_periods=4, min_rho=0.15, drift=None):
+    """The reference's 10 ms-periodic part, estimated per period from the
+    OTHER periods of the frame (leave-one-out, so a period's own data is never
+    subtracted from itself), aligned for the clock drift and fitted with a
+    complex gain per period. Skipped (zeros) when the frame holds fewer than
+    `min_periods` periods or the periods do not actually repeat (median
+    leave-one-out correlation < min_rho -- e.g. a capture with gaps).
+
+    `drift` (samples per period) can be passed in: it is the board's clock
+    offset, constant for a session, and measuring it is half the cost. All the
+    work is done on one batched FFT of the periods (shifts are phase ramps,
+    inner products are Parseval) -- ~4x cheaper than per-period shifts.
+    """
+    ref = np.asarray(ref)
+    per = int(round(LTE_FRAME_S * fs))
+    k = len(ref) // per if per > 0 else 0
+    zeros = np.zeros_like(ref)
+    if k < min_periods:
+        return PeriodicReference(zeros, False, 0.0, 0.0, k,
+                                 f"frame holds {k} x 10 ms periods, needs {min_periods}")
+    if drift is None:
+        drift, _ = lte_period_drift(ref, per)
+    blocks = ref[:k * per].reshape(k, per)
+    B = _fft(blocks, axis=1)                                   # (k, per)
+    ramp = _drift_ramps(per, k, round(float(drift), 4))       # advances block j by j*drift
+    A = B * ramp                                              # aligned to block 0
+    ph = np.exp(-1j * np.angle(A @ np.conj(A[0])))            # per-block phase vs block 0
+    R = A * ph[:, None]
+    total = R.sum(axis=0)
+    T = (total[None, :] - R) * (np.conj(ph)[:, None] / (k - 1)) * np.conj(ramp)   # leave-one-out
+    e = np.sum(np.abs(T) ** 2, axis=1)
+    c = np.sum(np.conj(T) * B, axis=1)
+    eb = np.sum(np.abs(B) ** 2, axis=1)
+    ok = e > 0
+    gain = np.where(ok, c / np.where(ok, e, 1.0), 0.0)
+    rhos = np.abs(c[ok]) / np.sqrt(e[ok] * eb[ok] + 1e-300)
+    rho = float(np.median(rhos)) if rhos.size else 0.0
+    if rho < min_rho:
+        return PeriodicReference(zeros, False, float(drift), rho, k,
+                                 f"periods do not repeat (correlation {rho:.2f} < {min_rho})")
+    out = np.zeros(len(ref), dtype=np.result_type(ref, np.complex64))
+    out[:k * per] = _ifft(T * gain[:, None], axis=1).reshape(-1)
+    frac_db = 10 * np.log10(max(np.mean(np.abs(out[:k * per]) ** 2), 1e-300)
+                            / max(np.mean(np.abs(ref[:k * per]) ** 2), 1e-300))
+    return PeriodicReference(out, True, float(drift), rho, k, f"{frac_db:+.1f} dB of the reference")
 
 
 # =============================================================================
@@ -2518,13 +2649,18 @@ def residual_power_weight(residual, segment):
 
 def process_frame(ref, surv, fs, lo_hz, *, cancel="eca-b", n_taps=64, n_batches=8,
                   clean_iters=32, max_delay_samples=300, max_doppler_hz=4000.0,
-                  self_amb=None, mask_kwargs=None, floor="range", weight_segment=0):
+                  self_amb=None, mask_kwargs=None, floor="range", weight_segment=0,
+                  condition_reference=False, conditioning_drift=None):
     """One frame, start to finish: coherence -> cancellation -> CAF -> mask -> peak.
 
     `cancel` is "eca-b", "clean", or None. Cancellation runs on the
     surveillance channel only; the reference channel is left alone because it
     is the model, not the thing being cleaned. `weight_segment` > 0 applies
     residual_power_weight (opt-in; see there for when it helps and hurts).
+    `condition_reference` removes the reference's 10 ms-periodic part from the
+    copy the CAF correlates against (ECA-B still models the full reference);
+    opt-in, see periodic_reference_part. Pass the previous frame's
+    `conditioning.drift_samples` as conditioning_drift to skip re-measuring it.
     """
     coh = coherence(ref, surv, fs=fs)
 
@@ -2542,10 +2678,16 @@ def process_frame(ref, surv, fs, lo_hz, *, cancel="eca-b", n_taps=64, n_batches=
 
     if weight_segment:
         surv_clean = residual_power_weight(surv_clean, weight_segment)
-    caf_res = caf(ref, surv_clean, fs, max_delay_samples, max_doppler_hz)
+    cond = None
+    ref_caf = ref
+    if condition_reference:
+        cond = periodic_reference_part(ref, fs, drift=conditioning_drift)
+        if cond.applied:
+            ref_caf = ref - cond.periodic
+    caf_res = caf(ref_caf, surv_clean, fs, max_delay_samples, max_doppler_hz)
     mask = build_detection_mask(caf_res, self_amb=self_amb, **(mask_kwargs or {}))
     det = peak_detection(caf_res, mask, lo_hz, floor=floor)
-    return FrameResult(coh, canc, caf_res, mask, det)
+    return FrameResult(coh, canc, caf_res, mask, det, cond)
 
 
 # =============================================================================
@@ -2699,6 +2841,46 @@ def run_self_tests(verbose=True):
     _check("inject_echo puts the echo at its delay and Doppler",
            ce.delay_samples[je] == 7 and abs(ce.doppler_hz[ie] - 120.0) <= ce.doppler_resolution_hz,
            f"peak at delay {ce.delay_samples[je]}, {ce.doppler_hz[ie]:+.1f} Hz")
+
+    # --- reference conditioning: the 10 ms-periodic part ---------------------------
+    rng_p = np.random.default_rng(21)
+    fs_p, per_p, k_p, drift_p = 1e6, 10_000, 12, 0.3
+    # Bursty, like LTE's sync/broadcast symbols: 1 ms of every 10 ms frame. A
+    # flat random template has no 100 Hz power pattern and so makes no line.
+    tmpl_p = (rng_p.standard_normal(per_p) + 1j * rng_p.standard_normal(per_p)) * np.where(
+        np.arange(per_p) < per_p // 10, 3.0, 0.0)
+    periodic_true = np.concatenate([_frac_shift(tmpl_p, j * drift_p) * np.exp(0.7j * j)
+                                    for j in range(k_p)])
+    data_p = 2.0 * (rng_p.standard_normal(per_p * k_p) + 1j * rng_p.standard_normal(per_p * k_p))
+    ref_p = periodic_true + data_p                       # periodic part ~6 dB under the data
+    pr = periodic_reference_part(ref_p, fs_p)
+    left = ref_p - pr.periodic
+    leak_db = 10 * np.log10(abs(np.vdot(periodic_true, left)) ** 2
+                            / (np.vdot(periodic_true, periodic_true).real * np.vdot(left, left).real))
+    keep_db = 10 * np.log10(abs(np.vdot(data_p, left)) ** 2
+                            / (np.vdot(data_p, data_p).real * np.vdot(left, left).real))
+    _check("periodic_reference_part: finds the clock drift and removes the periodic part, "
+           "keeps the data", pr.applied and abs(pr.drift_samples - drift_p) < 0.05
+           and leak_db < -15 and keep_db > -0.5,
+           f"drift {pr.drift_samples:+.3f} (true {drift_p:+.3f}), periodic left {leak_db:.1f} dB, "
+           f"data kept {keep_db:+.2f} dB, {pr.describe()}")
+    # The k x 100 Hz line made by a surveillance channel that carries only the
+    # periodic part, and an echo of the data: the line goes, the echo stays.
+    surv_p = 0.3 * np.roll(periodic_true, 7) + inject_echo(data_p, np.zeros_like(data_p), 5, 130.0,
+                                                          -10.0, fs_p)
+    surv_p = surv_p + 0.5 * (rng_p.standard_normal(len(surv_p)) + 1j * rng_p.standard_normal(len(surv_p)))
+    c_plain = caf(ref_p, surv_p, fs_p, 16, 400.0)
+    c_cond = caf(left, surv_p, fs_p, 16, 400.0)
+    i100 = int(np.argmin(np.abs(c_plain.doppler_hz - 100.0)))
+    i130 = int(np.argmin(np.abs(c_plain.doppler_hz - 130.0)))
+    line_drop = 20 * np.log10(c_plain.magnitude[i100, 7] / c_cond.magnitude[i100, 7])
+    echo_change = 20 * np.log10(c_cond.magnitude[i130, 5] / c_plain.magnitude[i130, 5])
+    _check("conditioning removes a periodic-only line (100 Hz) and keeps a data echo",
+           line_drop > 10 and abs(echo_change) < 1.0,
+           f"line -{line_drop:.1f} dB, echo {echo_change:+.2f} dB")
+    pn = periodic_reference_part(data_p, fs_p)
+    _check("conditioning skips itself when nothing repeats (no false subtraction)",
+           not pn.applied and not pn.periodic.any(), pn.describe())
 
     # --- residual power weighting (opt-in) ---------------------------------------
     rng_w = np.random.default_rng(9)

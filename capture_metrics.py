@@ -69,7 +69,7 @@ def cmd_levels(args):
           "coherence is zero-lag, per frame.")
 
 
-def _detectability(capture, rel_db, echoes, frames, long_range):
+def _detectability(capture, rel_db, echoes, frames, long_range, condition_ref=False):
     ref_all, surv_all, meta, g_ref, g_surv = _load(capture, max_samples=FRAME * frames)
     fs, lo = meta["sample_rate_hz"], meta["lo_hz"]
     if long_range:
@@ -82,12 +82,17 @@ def _detectability(capture, rel_db, echoes, frames, long_range):
     n_fr = len(ref_all) // FRAME
     snrs = [[] for _ in echoes]
     false_pk = []
+    drift = None
     for k in range(n_fr):
         ref = ref_all[k * FRAME:(k + 1) * FRAME].astype(np.complex128)
         surv = surv_all[k * FRAME:(k + 1) * FRAME].astype(np.complex128)
         for d, f in echoes:
             surv = dsp.inject_echo(ref, surv, d, f, rel_db, fs, gain_diff_db=g_surv - g_ref)
-        fr = dsp.process_frame(ref, surv, fs, lo, n_batches=nb, mask_kwargs=mask_kwargs, **search)
+        fr = dsp.process_frame(ref, surv, fs, lo, n_batches=nb, mask_kwargs=mask_kwargs,
+                               condition_reference=condition_ref, conditioning_drift=drift,
+                               **search)
+        if fr.conditioning is not None and fr.conditioning.applied:
+            drift = fr.conditioning.drift_samples
         snr = dsp.snr_map_db(fr.caf, fr.mask.mask, "range")
         other = np.isfinite(snr)
         for i, (d, f) in enumerate(echoes):
@@ -110,7 +115,8 @@ def cmd_inject(args):
           "median strongest false peak")
     print(f"{'capture':44s} " + " ".join(f"{h:>16s}" for h in heads) + f" {'false pk':>9s} {'margin':>7s}")
     for c in args.captures:
-        snrs, false_pk, n = _detectability(c, args.rel_db, echoes, args.frames, args.long_range)
+        snrs, false_pk, n = _detectability(c, args.rel_db, echoes, args.frames, args.long_range,
+                                           args.condition_ref)
         cells = [f"{sum(np.array(s) >= thr):2d}/{n} {np.median(s):5.1f}dB" for s in snrs]
         margin = float(np.mean([np.median(s) for s in snrs]) - np.median(false_pk))
         print(f"{_name(c):44s} " + " ".join(f"{x:>16s}" for x in cells)
@@ -129,6 +135,9 @@ def main(argv=None):
     ij.add_argument("rel_db", type=float, help="echo level vs the direct signal, dB (e.g. -60)")
     ij.add_argument("captures", nargs="+")
     ij.add_argument("--frames", type=int, default=20, help="100 ms frames per capture (default 20)")
+    ij.add_argument("--condition-ref", action="store_true",
+                    help="remove the reference's 10 ms-periodic part before the CAF "
+                         "(pcr_dsp.periodic_reference_part)")
     ij.add_argument("--long-range", action="store_true",
                     help="300 delay bins / +/-2000 Hz, echoes at 1.8-7.8 km (aircraft window)")
     args = ap.parse_args(argv)

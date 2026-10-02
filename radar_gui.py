@@ -2190,6 +2190,7 @@ class LiveStreamWorker(threading.Thread):
         gaps = 0
         t_last = t_maxhold = time.time()
         t0 = self.session.t0
+        cond_drift, cond_state = None, None       # reference conditioning (opt-in)
         try:
             while not self.stop_event.is_set():
                 try:
@@ -2241,8 +2242,15 @@ class LiveStreamWorker(threading.Thread):
                 # The illuminator's self-ambiguity changes only with the
                 # illuminator, so it is computed once per session.
                 if self.self_amb is None:
+                    ref_sa = ref
+                    if p.get("condition_ref"):
+                        # The mask must describe the reference the CAF uses.
+                        pr = dsp.periodic_reference_part(ref, fs)
+                        if pr.applied:
+                            ref_sa = ref - pr.periodic
+                            cond_drift = pr.drift_samples
                     self.self_amb = dsp.self_ambiguity(
-                        ref, fs, max_delay_samples=p["max_delay_samples"],
+                        ref_sa, fs, max_delay_samples=p["max_delay_samples"],
                         max_doppler_hz=p["max_doppler_hz"])
 
                 frame = dsp.process_frame(
@@ -2254,7 +2262,15 @@ class LiveStreamWorker(threading.Thread):
                     self_amb=self.self_amb,
                     mask_kwargs=(dict(dsp.SHORT_RANGE_MASK_KWARGS)
                                  if p.get("short_range") else None),
+                    condition_reference=bool(p.get("condition_ref")),
+                    conditioning_drift=cond_drift,
                 )
+                if frame.conditioning is not None:
+                    if frame.conditioning.applied:
+                        cond_drift = frame.conditioning.drift_samples   # the board's clock offset
+                    if frame.conditioning.applied != cond_state:
+                        cond_state = frame.conditioning.applied
+                        self.session.mark(frame.conditioning.describe(), kind="system")
                 self._put_latest(self.q["coh"], frame.coherence)
 
                 tbd.snr_threshold_db = ctl.snr_threshold_db
@@ -2951,6 +2967,13 @@ class LiveRadarTab(ttk.Frame):
         ttk.Label(cancel_row, text="Batches:").pack(side="left", padx=(10, 2))
         self.param_vars["batches"] = tk.StringVar(value="8")
         ttk.Entry(cancel_row, textvariable=self.param_vars["batches"], width=6).pack(side="left")
+        # Opt-in: on 2026-09/10 recordings it never helped (0 to -3 dB on an
+        # injected echo) -- the repeating part IS the illumination when the
+        # cell is quiet, and absent when it is busy. Here to try on replays.
+        self.condition_ref_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(cancel_row, variable=self.condition_ref_var,
+                        text="Remove repeating LTE signal from reference (test; cost 0-3 dB "
+                             "on 2026-10 data)").pack(side="left", padx=(12, 0))
 
         # --- field recording: everything needed to improve this at home -----
         rec_row = ttk.LabelFrame(self, text="Field recording", padding=(8, 4))
@@ -3262,6 +3285,7 @@ class LiveRadarTab(ttk.Frame):
             batches=int(g["batches"].get()),
             wf_nperseg=256,
             short_range=bool(self.short_range_var.get()),
+            condition_ref=bool(self.condition_ref_var.get()),
             label=_safe_label(self.label_var.get()),
         )
         if p["short_range"] and p["cancel"] == "eca-b":
