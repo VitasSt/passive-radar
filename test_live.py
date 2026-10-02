@@ -20,6 +20,7 @@ Drives the UI from the Tk main thread via after(), like test_calibration.py.
 
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -132,9 +133,15 @@ def main():
     tab.label_var.set("simcar")
     RADIO.add_target(TARGET_RANGE_M, TARGET_RDOT, amp=0.03)
     tab.burst_var.set("1")
+    # The max-hold is saved during the session, not only on stop: a process
+    # that dies (2026-10-02, UHD abort on a USB drop) never reaches close().
+    gui.LiveStreamWorker.MAXHOLD_SAVE_S = 0.5
+    mid = {}
     script = [
         (0.0, tab.on_start),
         (3.0, lambda: tab.on_mark("TARGET IN")),
+        (4.5, lambda: mid.update(maxhold=tab.session is not None and os.path.exists(
+            os.path.join(tab.session.dir, "maxhold.npz")))),
         (5.0, tab.on_burst),
         (5.3, lambda: (tab.note_var.set("during burst"), tab.on_mark())),
         (6.0, lambda: setattr(RADIO, "fail_rx", 2)),      # the link drops, twice
@@ -142,6 +149,7 @@ def main():
     ]
     ok = run_live(app, tab, script, timeout=RUN_S + 60)
     check("live session ran and stopped cleanly", ok)
+    check("max-hold already on disk mid-session (survives a crash)", mid.get("maxhold"))
 
     sessions = [d for d in os.listdir(outdir) if d.startswith("live_")]
     check("one live session directory, named with the label",
@@ -346,6 +354,10 @@ def main():
         print(f"{len(failures)} FAILURE(S): " + "; ".join(failures))
         return 1
     print("test_live: all checks passed")
+    # ~600 MB of simulated I/Q per run: kept for inspection on failure only.
+    # 42 forgotten runs (~25 GB) had filled the system disk below the GUI's
+    # 5 GB recording cutoff by 2026-10-02, which then failed this very test.
+    shutil.rmtree(outdir, ignore_errors=True)
     return 0
 
 

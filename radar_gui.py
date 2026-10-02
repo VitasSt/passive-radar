@@ -70,6 +70,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolb
 import bring_up as bu  # reuse the verified dylib bootstrap + hardware layer
 import pcr_dsp as dsp  # the validated, self-tested processing chain
 import live_session    # what the Live tab records, and replaying it
+import gui_supervisor  # relaunches a live session the process died under
 
 
 # =============================================================================
@@ -741,9 +742,12 @@ class SweepPanel(DiagPanelBase):
         ax.set_title(f"Sweep {p['lo_start']/1e6:.0f}-{p['lo_stop']/1e6:.0f} MHz, chan{p['channel']}")
         self.fig.tight_layout()
 
-        lines = [f"noise floor: {noise_floor:.1f} dBFS", f"threshold:   {thresh:.1f} dBFS", "", "candidates:"]
+        lines = [f"band median: {noise_floor:.1f} dBFS (detection reference)",
+                 f"noise floor: {bu.spectrum_noise_floor(powers):.1f} dBFS (5th percentile)",
+                 f"threshold:   {thresh:.1f} dBFS", "", "candidates:"]
         for c, w, pw in candidates:
-            lines.append(f"  {c/1e6:9.3f} MHz  {w/1e6:5.1f} MHz wide  {pw:6.1f} dBFS")
+            lines.append(f"  {c/1e6:9.3f} MHz  {w/1e6:5.1f} MHz wide  {pw:6.1f} dBFS  "
+                         f"{bu.lte_band_name(c)}")
         if candidates:
             best = candidates[0]
             lines += ["", f"STRONGEST: {best[0]/1e6:.3f} MHz -- use this as LO elsewhere."]
@@ -1241,11 +1245,11 @@ class CalibrationWorker(threading.Thread):
         self.results["lo"] = best[0]
         self.log(f"Found {len(candidates)} candidate(s). Strongest: "
                  f"{best[0]/1e6:.3f} MHz, {best[1]/1e6:.1f} MHz wide, "
-                 f"{best[2]-noise_floor:.1f} dB above the noise floor "
-                 f"({bu.classify_carrier_width(best[1])}).")
+                 f"{best[2]-noise_floor:.1f} dB above the band median "
+                 f"({bu.classify_carrier_width(best[1])}, {bu.lte_band_name(best[0])}).")
         for c, w, p in candidates[1:4]:
             self.log(f"    also: {c/1e6:9.3f} MHz  {w/1e6:4.1f} MHz  "
-                     f"{p-noise_floor:.1f} dB above floor")
+                     f"{p-noise_floor:.1f} dB above the band median")
         self.sdr.rx_lo = int(best[0])
         self.log(f"Tuned to {self.sdr.rx_lo/1e6:.3f} MHz.")
         self.step("sweep", "done", f"{best[0]/1e6:.3f} MHz")
@@ -1906,6 +1910,9 @@ class LiveStreamWorker(threading.Thread):
     # 3 tries over ~26 s gave up while the board was still booting).
     MAX_RECONNECTS = 6
 
+    # The max-hold is otherwise written only when the session closes.
+    MAXHOLD_SAVE_S = 60.0
+
     # Raw I/Q recording switches itself off below this much free disk, so an
     # unattended session cannot fill the capture drive.
     MIN_FREE_BYTES = 5e9
@@ -2181,7 +2188,7 @@ class LiveStreamWorker(threading.Thread):
         frame_count, index = 0, 0
         fails = 0
         gaps = 0
-        t_last = time.time()
+        t_last = t_maxhold = time.time()
         t0 = self.session.t0
         try:
             while not self.stop_event.is_set():
@@ -2269,6 +2276,11 @@ class LiveStreamWorker(threading.Thread):
                 else:
                     trail.clear()
                 maxhold.push(frame.caf)
+                if time.time() - t_maxhold > self.MAXHOLD_SAVE_S:
+                    # A process that dies (2026-10-02: UHD aborted on a USB drop)
+                    # never reaches close(): keep a recent max-hold on disk.
+                    self.session.save_maxhold(maxhold)
+                    t_maxhold = time.time()
 
                 det = frame.detection
                 rec = {
@@ -3382,6 +3394,12 @@ class LiveRadarTab(ttk.Frame):
                     self.session = payload
                     self._set_session_buttons(True)
                     self.session_var.set(f"Session: {payload.dir}")
+                    if self.worker is not None and self.worker.replay is None:
+                        self._supervisor_state(live=True)
+                        note = gui_supervisor.restart_note()
+                        if note:
+                            self.session.mark(f"relaunched by the supervisor: {note}",
+                                              kind="system")
                 elif kind == "rate":
                     base = self.status_var.get().split(" | ")[0]
                     rec = ""
@@ -3477,7 +3495,28 @@ class LiveRadarTab(ttk.Frame):
                if k.status != "none" else "Kalman: no track")
         self.det_line_var.set(f"{kal}   |   {v.reason}")
 
+    def _supervisor_state(self, live):
+        """Tell the crash supervisor (gui_supervisor.py) whether a live radio
+        session is running and how to resume it. A no-op when unsupervised."""
+        if not live:
+            gui_supervisor.write_state(live=False)
+            return
+        g = self.param_vars
+        state = {"live": True, "label": _safe_label(self.label_var.get()) or None,
+                 "uri": self.app.cfg.uri, "short_range": bool(self.short_range_var.get()),
+                 "session_dir": self.session.dir if self.session is not None else None}
+        try:
+            state["max_delay"] = int(g["max_delay_samples"].get())
+            state["max_doppler"] = float(g["max_doppler_hz"].get())
+            ms = int(g["frame_len"].get()) / self.app.cfg.sample_rate * 1000
+            if _cpi_preset(round(ms)) is not None:      # only a preset can be passed back
+                state["cpi_ms"] = round(ms)
+        except ValueError:
+            pass
+        gui_supervisor.write_state(**state)
+
     def _finish(self, session_dir=None):
+        self._supervisor_state(live=False)
         was_replay = self.worker is not None and self.worker.replay is not None
         try:                                    # frames still queued at stop
             while True:
@@ -3499,6 +3538,7 @@ class LiveRadarTab(ttk.Frame):
             self.app.hw_busy.release()
 
     def shutdown(self):
+        self._supervisor_state(live=False)
         if self.stop_event is not None:
             self.stop_event.set()
         if self.worker is not None:
@@ -3587,6 +3627,14 @@ class App(tk.Tk):
         self.destroy()
 
 
+def _cpi_preset(ms):
+    """The Live tab's CPI preset label for `ms` milliseconds, or None."""
+    for label, (secs, _every) in LiveRadarTab.CPI_PRESETS.items():
+        if int(round(secs * 1000)) == int(ms):
+            return label
+    return None
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser(description="LibreSDR / B210 passive radar GUI")
@@ -3601,7 +3649,23 @@ def main():
                     help="Live: start in the long-range (aircraft) window instead of short "
                          "range -- 300 delay bins, +/-2000 Hz, 8 ECA-B batches; "
                          "--max-delay/--max-doppler still override")
+    ap.add_argument("--cpi-ms", type=int,
+                    help="Live: integration time per frame, one of the presets "
+                         f"({', '.join(str(int(s * 1000)) for s, _ in LiveRadarTab.CPI_PRESETS.values())})")
+    ap.add_argument("--no-supervise", action="store_true",
+                    help="run the GUI in this process only (no crash supervisor). By default "
+                         "a small parent process relaunches a live session that dies "
+                         "with the process -- see gui_supervisor.py")
     args = ap.parse_args()
+    if args.cpi_ms is not None and _cpi_preset(args.cpi_ms) is None:
+        ap.error(f"--cpi-ms {args.cpi_ms}: not a preset")
+    if not args.no_supervise and os.environ.get(gui_supervisor.CHILD_ENV) != "1":
+        # UHD can abort the whole process from its own C++ thread when the
+        # board drops off USB (2026-10-02) -- uncatchable in here. The parent
+        # relaunches a live session that died that way.
+        state = os.path.join(os.path.abspath(SharedConfig().outdir), "gui_state.json")
+        sys.exit(gui_supervisor.supervise(
+            [sys.executable, os.path.abspath(sys.argv[0])], sys.argv[1:], state))
     app = App()
     if args.uri:
         app.cfg.uri = args.uri
@@ -3621,6 +3685,9 @@ def main():
             tab.param_vars["max_delay_samples"].set(str(args.max_delay))
         if args.max_doppler is not None:
             tab.param_vars["max_doppler_hz"].set(str(int(args.max_doppler)))
+        if args.cpi_ms is not None:
+            tab.cpi_var.set(_cpi_preset(args.cpi_ms))
+            tab._on_cpi()
         tab.label_var.set(args.label)
         app.after(800, tab.on_start)
     app.mainloop()

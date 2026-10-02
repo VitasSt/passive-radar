@@ -30,7 +30,7 @@ Per session directory  captures/live_YYYYMMDD_HHMMSS[_label]/ :
                          peak, top-5 eligible bins, TBD verdict, Kalman state
     events.jsonl         one line per mark, burst capture, start/stop
     capture_meta.json    + capture_NNNNN.npy -- raw I/Q of recorded frames
-    maxhold.npz          element-wise max CAF over the session (on stop)
+    maxhold.npz          element-wise max CAF over the session (every minute, and on stop)
 """
 
 import datetime
@@ -235,18 +235,26 @@ class LiveSession:
             # old every-10th-frame flush.
             self._frames_f.flush()
 
+    def save_maxhold(self, maxhold):
+        """Write maxhold.npz (atomically: a crash mid-write leaves the last one)."""
+        if maxhold is None or not maxhold.n_frames:
+            return
+        path = os.path.join(self.dir, "maxhold.npz")
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            np.savez_compressed(f, magnitude=maxhold.magnitude,
+                                doppler_hz=maxhold.doppler_hz,
+                                delay_samples=maxhold.delay_samples,
+                                fs=maxhold.fs, frames=maxhold.n_frames)
+        os.replace(tmp, path)
+
     def close(self, maxhold=None):
         self.mark("session stop", kind="system")
         with self._lock:
             self._write_sidecar()
             self._frames_f.close()
             self._events_f.close()
-        if maxhold is not None and maxhold.n_frames:
-            np.savez_compressed(os.path.join(self.dir, "maxhold.npz"),
-                                magnitude=maxhold.magnitude,
-                                doppler_hz=maxhold.doppler_hz,
-                                delay_samples=maxhold.delay_samples,
-                                fs=maxhold.fs, frames=maxhold.n_frames)
+        self.save_maxhold(maxhold)
         summary = dict(self.meta)
         summary.update({"duration_s": round(time.time() - self.t0, 2),
                         "frames_logged": self.frames_logged,
