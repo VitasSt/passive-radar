@@ -249,7 +249,7 @@ EXFAT_SAFE_MAX_FILE_BYTES = 2 * (1024 ** 3)  # 2 GiB
 # `sweep` to find its own illuminator, after which `--save-session` records the
 # new values and every later mode picks them up automatically.
 # -----------------------------------------------------------------------------
-DEFAULT_LO_HZ = 1827.959e6      # LTE B3 downlink block found by sweep at this site
+DEFAULT_LO_HZ = 1827.959e6      # LTE B3 downlink block found by sweep at this site (B3 is right here)
 DEFAULT_GAIN0_DB = 40.5         # chan0 = surveillance: weak echoes, wants gain
 DEFAULT_GAIN1_DB = 18.0         # chan1 = reference: strong direct signal, clipped at 50
 
@@ -921,6 +921,33 @@ def make_run_dir(base, mode, timestamped=True):
 # Band sweep -- shared by the CLI, the GUI panel, and the calibration wizard
 # =============================================================================
 
+#: LTE downlink bands in use in Europe (band, low MHz, high MHz). Band 28's
+#: downlink nominally reaches 803 MHz, but 791-821 is band 20 here.
+LTE_DL_BANDS = (("B28", 758.0, 791.0), ("B20", 791.0, 821.0), ("B8", 925.0, 960.0),
+                ("B3", 1805.0, 1880.0), ("B1", 2110.0, 2170.0), ("B7", 2620.0, 2690.0))
+
+
+def lte_band_name(f_hz):
+    """"LTE B20 (791-821 MHz)" for a frequency inside a downlink band, else a
+    plain "not in an LTE downlink band". The sweep used to call every carrier
+    "LTE B3" -- including band 20 at 796 MHz on 2026-10-02."""
+    f = float(f_hz) / 1e6
+    for name, lo, hi in LTE_DL_BANDS:
+        if lo <= f < hi:
+            return f"LTE {name} ({lo:.0f}-{hi:.0f} MHz)"
+    return "not in an LTE downlink band"
+
+
+def spectrum_noise_floor(powers_dbfs, pct=5.0):
+    """Noise floor of a stitched sweep: a LOW percentile, not the median. With
+    the band mostly occupied (791-821 MHz on 2026-10-02) the median sits on
+    signal -- it read -68.5 dBFS where the empty spectrum above 821 MHz was
+    ~-94. The sweep's carrier detector still thresholds against the median
+    (the "band median"); this is only the number reported as the floor."""
+    p = np.asarray(powers_dbfs, dtype=float)
+    return float(np.percentile(p, pct)) if p.size else 0.0
+
+
 def classify_carrier_width(w_hz):
     for bw in (5e6, 10e6, 15e6, 20e6):
         if abs(w_hz - bw) / bw < 0.35:
@@ -984,7 +1011,9 @@ def sweep_band(sdr, fs, lo_start, lo_stop, step, n_samples, threshold_db=6.0,
     freqs, powers = freqs[order], powers[order]
 
     # Candidate detection: contiguous runs of bins sitting threshold_db above
-    # the band's median (our noise-floor estimate).
+    # the band's median. (Returned as `noise_floor` for the callers' sake, but
+    # it is the BAND MEDIAN: on an occupied band it sits on signal -- see
+    # spectrum_noise_floor for the real floor.)
     noise_floor = float(np.median(powers))
     idx = np.where(powers > noise_floor + threshold_db)[0]
     runs = np.split(idx, np.where(np.diff(idx) > 1)[0] + 1) if len(idx) else []
@@ -1007,7 +1036,7 @@ def sweep_band(sdr, fs, lo_start, lo_stop, step, n_samples, threshold_db=6.0,
 # =============================================================================
 
 def cmd_sweep(args):
-    print_header("SWEEP -- band survey, find LTE B3 downlink carriers")
+    print_header("SWEEP -- band survey, find LTE downlink carriers")
     apply_session_defaults(args, keys=("gain0", "gain1", "sample_rate", "rf_bandwidth"))
     roles = session_roles(args)
     outdir = make_run_dir(args.outdir, "sweep")
@@ -1028,22 +1057,29 @@ def cmd_sweep(args):
         threshold_db=args.threshold_db, min_width_mhz=args.min_width_mhz,
         channel=args.channel, progress=_progress,
     )
-    thresh = noise_floor + args.threshold_db
+    band_median = noise_floor                  # what sweep_band thresholds against
+    true_floor = spectrum_noise_floor(powers)
+    thresh = band_median + args.threshold_db
 
     print()
     print(f"{'Center (MHz)':>14} {'Width (MHz)':>12} {'Power (dBFS)':>13}  Classification")
     for c, w, p in candidates:
-        print(f"{c/1e6:14.3f} {w/1e6:12.3f} {p:13.1f}  {classify_carrier_width(w)}")
+        print(f"{c/1e6:14.3f} {w/1e6:12.3f} {p:13.1f}  {classify_carrier_width(w)}, "
+              f"{lte_band_name(c)}")
 
     print()
+    print(f"Band median {band_median:.1f} dBFS (the detection reference); noise floor "
+          f"{true_floor:.1f} dBFS (5th percentile of the sweep).")
     if candidates:
         best = candidates[0]
         print(f"Strongest candidate: {best[0]/1e6:.3f} MHz, ~{best[1]/1e6:.1f} MHz wide, "
-              f"{best[2]:.1f} dBFS ({best[2]-noise_floor:.1f} dB above noise floor).")
-        print("Plain language: this is most likely the strongest LTE B3 downlink carrier "
-              "visible right now. Antennas are indoors and unaimed, so 'weak but clearly "
-              "above the noise floor' is a normal, GOOD result at this stage -- you're "
-              "confirming the receive chain works end-to-end, not doing link-budget analysis.")
+              f"{best[2]:.1f} dBFS ({best[2]-true_floor:.1f} dB above the noise floor, "
+              f"{best[2]-band_median:.1f} dB above the band median).")
+        print(f"Plain language: this is most likely the strongest {lte_band_name(best[0])} "
+              "downlink carrier visible right now. Antennas are indoors and unaimed, so 'weak "
+              "but clearly above the noise floor' is a normal, GOOD result at this stage -- "
+              "you're confirming the receive chain works end-to-end, not doing link-budget "
+              "analysis.")
         # Saved rather than printed-and-retyped: this value is in Hz, the table
         # above is in MHz, and copying between the two is the exact slip that
         # needed its own error message in configure_rx.
@@ -1059,7 +1095,10 @@ def cmd_sweep(args):
 
     fig, ax = plt.subplots(figsize=(12, 5))
     ax.plot(freqs / 1e6, powers, lw=0.8)
-    ax.axhline(noise_floor, color="gray", ls="--", lw=0.8, label=f"noise floor {noise_floor:.1f} dBFS")
+    ax.axhline(band_median, color="gray", ls="--", lw=0.8,
+               label=f"band median {band_median:.1f} dBFS")
+    ax.axhline(true_floor, color="black", ls=":", lw=0.8,
+               label=f"noise floor (5th pct) {true_floor:.1f} dBFS")
     ax.axhline(thresh, color="red", ls="--", lw=0.8, label=f"threshold {thresh:.1f} dBFS")
     for c, w, _p in candidates:
         ax.axvspan((c - w / 2) / 1e6, (c + w / 2) / 1e6, color="orange", alpha=0.2)
@@ -1078,8 +1117,11 @@ def cmd_sweep(args):
             "config": cfg,
             "lo_start_hz": args.lo_start, "lo_stop_hz": args.lo_stop, "step_hz": args.step,
             "channel": args.channel,
-            "noise_floor_dbfs": noise_floor, "threshold_dbfs": thresh,
-            "candidates": [{"center_hz": c, "width_hz": w, "power_dbfs": p} for c, w, p in candidates],
+            # noise_floor_dbfs kept for old readers: it is the band median.
+            "noise_floor_dbfs": band_median, "band_median_dbfs": band_median,
+            "noise_floor_p5_dbfs": true_floor, "threshold_dbfs": thresh,
+            "candidates": [{"center_hz": c, "width_hz": w, "power_dbfs": p,
+                            "band": lte_band_name(c)} for c, w, p in candidates],
         }, f, indent=2)
     print(f"Saved results: {results_path}")
 
@@ -2101,6 +2143,9 @@ def cmd_capture(args):
 
     sidecar_meta = {
         "timestamp": datetime.datetime.now().isoformat(),
+        # Absolute start (unix s), as bursts record it: lines the capture up
+        # with an external clock -- e.g. a phone's GPX track (gpx_truth.py).
+        "t_start_unix": time.time(),
         "label": args.label,
         "note": args.note,
         "sample_rate_hz": fs,
@@ -2422,7 +2467,9 @@ def cmd_analyze(args):
             print("    so this is the reference-antenna problem, measured at the geometry")
             print("    that makes it worst. Fix the antenna before spending a field day.")
     print(f"\nPer-frame chain (cancellation: {args.cancel}; SNR floor: {args.floor}, "
-          f"threshold {args.snr_threshold:g} dB):")
+          f"threshold {args.snr_threshold:g} dB"
+          + (f"; residual weighted 1/power per {args.weight_ms:g} ms" if args.weight_ms else "")
+          + "):")
     print(f"  {'#':>3} {'t (s)':>7} {'coh':>6} {'cancel':>8} {'delay':>7} {'doppler':>9} "
           f"{'snr':>7}  track  kalman")
     rows = []
@@ -2440,6 +2487,7 @@ def cmd_analyze(args):
             self_amb=None if args.no_self_ambiguity_mask else self_amb,
             mask_kwargs=mask_kwargs,
             floor=args.floor,
+            weight_segment=int(round(args.weight_ms * 1e-3 * fs)),
         )
         t_i = frame_times[i] if frame_times else i * frame / fs
         if not tbd_scaled:
@@ -2522,14 +2570,21 @@ def cmd_analyze(args):
     # five cells per frame and follow each one that persists with its own
     # kinematics (see pcr_dsp.link_chains).
     chains = dsp.link_chains(cells_per_frame, cell_times, fs=fs, lo_hz=lo_hz,
-                             doppler_tol_hz=max(15.0, 2 * (dop_res or 0.0)))
+                             doppler_tol_hz=max(15.0, 2 * (dop_res or 0.0)),
+                             doppler_res_hz=dop_res)
+    target_chains, lte_chains = dsp.split_lte_chains(chains)
     print()
     print(f"MULTI-TARGET CHAINS (top 5 cells per frame, >= 4 consecutive frames holding the "
           f"delay its own Doppler predicts, +/-1 bin, and Doppler within "
-          f"{max(15.0, 2 * (dop_res or 0.0)):.0f} Hz): {len(chains)}")
-    for c in chains[:8]:
+          f"{max(15.0, 2 * (dop_res or 0.0)):.0f} Hz): {len(target_chains)}")
+    for c in target_chains[:8]:
         print(f"    {c.describe(fs)}")
-    if chains:
+    if lte_chains:
+        print(f"  set aside, {len(lte_chains)} on LTE 10 ms frame lines (k x 100 Hz) without the "
+              "range migration their Doppler implies -- frame structure:")
+        for c in lte_chains[:4]:
+            print(f"    {c.describe(fs)}")
+    if target_chains:
         print("  Noise does not repeat like this (0 chains in 200 synthetic noise bursts; 0 on")
         print("  the 2026-09-30 sky bursts). Fixed structure can: a chain parked in one bin at")
         print("  a Doppler that implies motion is suspect -- compare with the self-ambiguity")
@@ -2895,6 +2950,11 @@ def build_parser():
                           "since 2026-09-28), 'global' = one median for the whole map (old)")
     an.add_argument("--snr-threshold", type=float, default=None,
                      help="per-frame SNR a peak must exceed to count toward a track")
+    an.add_argument("--weight-ms", type=float, default=0.0,
+                     help="weight the cancelled surveillance by 1/(its power) per this many ms "
+                          "(0 = off, the default). Opt-in for POOR geometry: +1.5..3 dB where "
+                          "coherence was low on 2026-10-02, but up to -2 dB at coherence 0.99 "
+                          "(pcr_dsp.residual_power_weight)")
     stt = sub.add_parser("static",
                          help="Stationary-target test: per-segment surveillance/reference "
                               "power ratio (field report Trial A, rec 6)")

@@ -62,6 +62,18 @@ C_M_S = 299_792_458.0
 # illuminator's frame timing, not a target. Notched by default everywhere.
 LTE_SUBFRAME_RATE_HZ = 1000.0
 
+# The 10 ms radio frame does the same at k x 100 Hz (the 5 ms sync signals at
+# k x 200 Hz). Found 2026-10-02 on the road with low coherence: 6 of 8
+# multi-frame chains sat at exactly +/-201 Hz, sometimes both signs at one
+# delay, parked in range; 16-18 % of frame peaks lay on these lines against
+# 7.5 % by chance (at chance in the high-coherence sessions). Too dense to
+# notch (one cell per 100 Hz is 5 % of the axis at 200 ms CPI, and a car at
+# 100 Hz is 30 km/h), so they are not masked: a chain or TBD track ON a line
+# is accepted only when its range migrates as its own Doppler says it must --
+# fixed structure cannot, a real car has to. See lte_frame_line().
+LTE_FRAME_RATE_HZ = 100.0
+LTE_LINE_TOL_CELLS = 0.75     # Doppler cells: the line is narrow, but scalloping
+
 # Measured on real captures, 2026-09-19 session: achieved ECA-B cancellation
 # against raw inter-channel coherence. Reproduced here so the field tool can
 # turn a live coherence number into a realistic expectation *before* you spend
@@ -1180,12 +1192,50 @@ def peak_detection(caf_res, mask_report, lo_hz, floor="range"):
 # 2026-09-30 road burst that holds four car-like tracks, analyze said NO
 # CONFIRMED TRACK. These keep the N strongest cells per frame and link them.
 
+def lte_frame_line(doppler_hz, doppler_res_hz, rate_hz=LTE_FRAME_RATE_HZ,
+                   tol_cells=LTE_LINE_TOL_CELLS):
+    """k (non-zero) when `doppler_hz` sits on the k-th LTE frame line
+    (k x 100 Hz, within tol_cells Doppler cells), else 0. Zero Doppler is the
+    clutter notch's business, not a frame line."""
+    if not doppler_res_hz or not rate_hz:
+        return 0
+    k = int(round(float(doppler_hz) / rate_hz))
+    if k == 0 or abs(float(doppler_hz) - k * rate_hz) > tol_cells * float(doppler_res_hz):
+        return 0
+    return k
+
+
+def migration_consistent(delays, times_s, doppler_hz, lo_hz, fs, tol_bins=1.0, min_bins=1.0):
+    """Does this delay track move the way its own Doppler says it must?
+
+    Bistatic Doppler IS the range rate (exact), so over the track's duration
+    it predicts a delay change. True only when that prediction is at least
+    `min_bins` (otherwise nothing can be proven either way) and the observed
+    change -- a least-squares fit, so single-bin jitter does not decide it --
+    has the same sign, lies within `tol_bins` of it, AND covers at least half
+    of it. (Without the last condition a peak that held one bin for 1.2 s at
+    -200 Hz, predicted +1.3 bins, passed on one jittered frame: +0.3 bins.)
+    """
+    t = np.asarray(times_s, dtype=float)
+    d = np.asarray(delays, dtype=float)
+    if lo_hz is None or len(t) < 2 or not np.all(np.isfinite(t)) or t[-1] <= t[0]:
+        return False
+    dur = t[-1] - t[0]
+    pred = float(range_rate_for_doppler_m_s(doppler_hz, lo_hz)) * dur / delay_bin_m(fs)
+    if abs(pred) < min_bins:
+        return False
+    obs = float(np.polyfit(t, d, 1)[0]) * dur
+    return bool(np.sign(obs) == np.sign(pred) and abs(obs - pred) <= tol_bins
+                and abs(obs) >= 0.5 * abs(pred))
+
+
 @dataclasses.dataclass
 class Chain:
     """One cell followed across consecutive frames."""
     frames: list                # frame indices
     times_s: list
     cells: list                 # (delay_samples, doppler_hz, snr_db) per frame
+    lte_line: int = 0           # k: parked on the k x 100 Hz LTE frame line (not a target)
 
     def __len__(self):
         return len(self.cells)
@@ -1197,13 +1247,16 @@ class Chain:
     def describe(self, fs):
         d0, d1 = self.cells[0][0], self.cells[-1][0]
         f = np.median([c[1] for c in self.cells])
+        line = (f"  [LTE frame line {self.lte_line * LTE_FRAME_RATE_HZ:+.0f} Hz, no range "
+                "migration: frame structure]" if self.lte_line else "")
         return (f"t={self.times_s[0]:.2f}-{self.times_s[-1]:.2f} s x{len(self)}: delay {d0}->{d1} "
                 f"({d0 * delay_bin_m(fs):.0f}->{d1 * delay_bin_m(fs):.0f} m), "
-                f"{f:+.0f} Hz, peak {self.peak_snr_db:.1f} dB")
+                f"{f:+.0f} Hz, peak {self.peak_snr_db:.1f} dB{line}")
 
     def to_dict(self):
         return {"frames": list(self.frames), "times_s": [float(t) for t in self.times_s],
-                "cells": [[int(d), float(f), float(s)] for d, f, s in self.cells]}
+                "cells": [[int(d), float(f), float(s)] for d, f, s in self.cells],
+                "lte_line": int(self.lte_line)}
 
 
 def top_cells(caf_res, mask, n=5, floor="range", guard=(2, 1)):
@@ -1224,7 +1277,7 @@ def top_cells(caf_res, mask, n=5, floor="range", guard=(2, 1)):
 
 
 def link_chains(rows, times_s, *, fs, lo_hz=None, min_len=4, delay_tol=1,
-                doppler_tol_hz=15.0, max_gap_factor=1.5):
+                doppler_tol_hz=15.0, max_gap_factor=1.5, doppler_res_hz=None):
     """Chains of >= min_len consecutive frames through per-frame top cells.
 
     A cell links to the strongest cell of the NEXT frame within doppler_tol_hz
@@ -1238,6 +1291,11 @@ def link_chains(rows, times_s, *, fs, lo_hz=None, min_len=4, delay_tol=1,
     frame at a steady Doppler; noise cells land independently. On 2026-09-30
     sky/plane bursts held 0 chains and road bursts at 7-10 dB cancellation 0,
     while the two road bursts at >= 11 dB held 5 with car kinematics.
+
+    With `doppler_res_hz` (and lo_hz), a chain whose median Doppler sits on
+    an LTE frame line (k x 100 Hz) and whose range does not migrate as that
+    Doppler requires gets `lte_line = k`: still returned, so it can be shown,
+    but it is frame structure, not a target (see split_lte_chains).
     """
     n = len(rows)
     if n < min_len:
@@ -1276,7 +1334,18 @@ def link_chains(rows, times_s, *, fs, lo_hz=None, min_len=4, delay_tol=1,
             continue
         kept.append(c)
         used |= key
+    if doppler_res_hz and lo_hz:
+        for c in kept:
+            f = float(np.median([x[1] for x in c.cells]))
+            k = lte_frame_line(f, doppler_res_hz)
+            if k and not migration_consistent([x[0] for x in c.cells], c.times_s, f, lo_hz, fs):
+                c.lte_line = k
     return kept
+
+
+def split_lte_chains(chains):
+    """(target-like chains, chains parked on LTE frame lines)."""
+    return [c for c in chains if not c.lte_line], [c for c in chains if c.lte_line]
 
 
 # =============================================================================
@@ -1798,6 +1867,7 @@ class TrackBeforeDetect:
         self.min_doppler_span = float(min_doppler_span)
         self.kinematic_drift_bins = float(kinematic_drift_bins)
         self.min_moving_doppler_hz = 20.0
+        self.doppler_res_hz = None        # set by scale_to(): enables the LTE-line test
         self.lo_hz = None
         self.fs = None
         self.history = deque(maxlen=self.n_frames)
@@ -1839,6 +1909,7 @@ class TrackBeforeDetect:
                                     4.0 * caf_res.doppler_resolution_hz)
         self.max_delay_step = max(delay_fraction * span_delay, 4.0)
         self.min_moving_doppler_hz = 2.0 * caf_res.doppler_resolution_hz
+        self.doppler_res_hz = float(caf_res.doppler_resolution_hz)
         return self
 
     def reset(self):
@@ -1880,6 +1951,25 @@ class TrackBeforeDetect:
         dopps = np.array([d.doppler_hz for d in hits], dtype=float)
         delay_span = float(delays.max() - delays.min())
         doppler_span = float(dopps.max() - dopps.min())
+
+        # Every hit on one LTE frame line (k x 100 Hz): only a range track that
+        # migrates as that Doppler requires is a target; parked or hopping
+        # between delays at a constant line Doppler is the frame structure.
+        lines = {lte_frame_line(f, self.doppler_res_hz) for f in dopps}
+        if len(lines) == 1 and 0 not in lines:
+            k = lines.pop()
+            recent = list(self.long)[-len(self.history):]
+            times = [tt for tt, d in recent
+                     if d is not None and d.snr_db >= self.snr_threshold_db]
+            moves = (self.lo_hz is not None and len(times) == len(hits)
+                     and all(tt is not None for tt in times)
+                     and migration_consistent(delays, times, float(np.mean(dopps)),
+                                              self.lo_hz, self.fs))
+            if not moves:
+                return TrackVerdict(False, f"on the LTE 10 ms frame line ({k * LTE_FRAME_RATE_HZ:+.0f} Hz) "
+                                           "without the range migration its Doppler implies -- "
+                                           "illuminator frame structure, not a target",
+                                    len(hits), n_frames, delay_span, doppler_span)
 
         d_step = np.abs(np.diff(delays)).max() if len(delays) > 1 else 0.0
         f_step = np.abs(np.diff(dopps)).max() if len(dopps) > 1 else 0.0
@@ -2307,14 +2397,134 @@ class FrameResult:
     detection: Detection | None
 
 
+# =============================================================================
+# Capture metrics -- the two numbers that carried the 2026-10-02 field day
+# =============================================================================
+
+#: AD9361 12-bit full scale in raw counts (same convention as bring_up.FULL_SCALE).
+ADC_FULL_SCALE_COUNTS = 2047.0
+
+
+@dataclasses.dataclass
+class LevelStats:
+    """Per-frame channel levels of one capture (see channel_levels)."""
+    rel_db: np.ndarray          # surveillance vs reference power, gain-corrected, dB
+    surv_dbfs: np.ndarray       # mean power per frame, dBFS
+    ref_dbfs: np.ndarray
+    coherence: np.ndarray       # |normalised zero-lag correlation| per frame
+    surv_peak_dbfs: float       # largest |I| or |Q| over the capture
+    ref_peak_dbfs: float
+    surv_clip_pct: float        # % of samples with |I| or |Q| at full scale
+    ref_clip_pct: float
+
+    @staticmethod
+    def _iqr(x):
+        return float(np.percentile(x, 75) - np.percentile(x, 25))
+
+    def summary(self):
+        return {"leakage_db": float(np.median(self.rel_db)), "leakage_iqr_db": self._iqr(self.rel_db),
+                "surv_dbfs": float(np.median(self.surv_dbfs)), "ref_dbfs": float(np.median(self.ref_dbfs)),
+                "surv_peak_dbfs": self.surv_peak_dbfs, "ref_peak_dbfs": self.ref_peak_dbfs,
+                "surv_clip_pct": self.surv_clip_pct, "ref_clip_pct": self.ref_clip_pct,
+                "coherence": float(np.median(self.coherence)), "coherence_iqr": self._iqr(self.coherence),
+                "frames": int(len(self.rel_db))}
+
+
+def channel_levels(ref, surv, fs, gain_ref_db, gain_surv_db, frame_s=0.1):
+    """Surveillance-vs-reference power ("leakage"), absolute levels, peaks,
+    clipping and zero-lag coherence, per `frame_s` frame, from ONE capture.
+
+    The leakage number is the 2026-09-30/10-02 figure of merit for antenna
+    placement, polarisation and shielding: the tower's power swings 10-18 dB
+    within seconds, but both channels see the same swing, so the ratio (with
+    the two gains taken out) holds to ~1 dB. It reproduced the 09-30 mesh
+    A-B-A (-17.3 / -18.5 / -5.7 dB) to 0.2 dB. Raw counts in, as load_capture
+    returns them.
+    """
+    ref = np.asarray(ref)
+    surv = np.asarray(surv)
+    n = max(1, int(round(frame_s * fs)))
+    k = len(ref) // n
+    if k == 0:
+        raise ValueError(f"capture shorter than one {frame_s * 1e3:.0f} ms frame")
+    fs2 = ADC_FULL_SCALE_COUNTS ** 2
+    r = ref[:k * n].reshape(k, n)
+    s = surv[:k * n].reshape(k, n)
+    er = np.mean(np.abs(r) ** 2, axis=1)
+    es = np.mean(np.abs(s) ** 2, axis=1)
+    tiny = np.finfo(float).tiny
+    coh = np.abs(np.sum(np.conj(r) * s, axis=1)) / np.sqrt(np.maximum(es * er, tiny)) / n
+
+    def peak_clip(x):
+        m = np.maximum(np.abs(x.real), np.abs(x.imag))
+        return (20 * np.log10(max(float(m.max()), 1.0) / ADC_FULL_SCALE_COUNTS),
+                float(np.mean(m >= ADC_FULL_SCALE_COUNTS) * 100))
+
+    sp, sc = peak_clip(surv)
+    rp, rc = peak_clip(ref)
+    return LevelStats(
+        rel_db=10 * np.log10(np.maximum(es, tiny) / np.maximum(er, tiny)) - (gain_surv_db - gain_ref_db),
+        surv_dbfs=10 * np.log10(np.maximum(es, tiny) / fs2),
+        ref_dbfs=10 * np.log10(np.maximum(er, tiny) / fs2),
+        coherence=coh, surv_peak_dbfs=sp, ref_peak_dbfs=rp, surv_clip_pct=sc, ref_clip_pct=rc)
+
+
+def inject_echo(ref, surv, delay_samples, doppler_hz, rel_db, fs, gain_diff_db=0.0):
+    """surv + a synthetic point-target echo: the reference delayed by
+    `delay_samples` and shifted by `doppler_hz`, `rel_db` below the direct
+    signal AT THE ANTENNA (`gain_diff_db` = surveillance gain - reference gain
+    puts it on the surveillance channel's scale).
+
+    Ideal (no fading, no acceleration, a clean copy of what the reference
+    sees), so it measures the processing floor, not a real car's echo. But it
+    is set relative to the illuminator, so it compares setups fairly whatever
+    the tower's load was: the method behind the 2026-10-02 results.
+    """
+    ref = np.asarray(ref)
+    out = np.array(surv, dtype=np.result_type(surv, np.complex128), copy=True)
+    d = int(delay_samples)
+    n = len(ref)
+    amp = 10 ** ((float(rel_db) + float(gain_diff_db)) / 20)
+    t = np.arange(d, n) / float(fs)
+    out[d:] += amp * ref[:n - d] * np.exp(2j * np.pi * float(doppler_hz) * t)
+    return out
+
+
+def residual_power_weight(residual, segment):
+    """Weight the cancelled surveillance by 1 / (its own power) per `segment`
+    samples -- inverse-variance weighting of the matched filter when the
+    leftover interference power changes within the frame.
+
+    Measured 2026-10-02 with injected echoes (-60 dB), margin of the echo over
+    the strongest false peak vs no weighting: +1.5..+3 dB where coherence was
+    low (H/H road 0.27, H/H sky 0.78; there our sector's load swings and
+    foreign-cell signal dominates the residual), but 0 to -2.3 dB on the 09-30
+    road burst at coherence 0.99 (the time-varying gain spreads the leftover
+    clutter in Doppler and raises the false peaks). Segment length 0.25-1 ms
+    behaves alike; 5 ms loses most of the gain. Hence opt-in, for poor
+    geometry only, and not the default anywhere.
+    """
+    r = np.asarray(residual)
+    seg = int(segment)
+    if seg <= 0 or len(r) < seg:
+        return r
+    n = len(r) // seg * seg
+    p = np.mean(np.abs(r[:n].reshape(-1, seg)) ** 2, axis=1)
+    p = np.repeat(np.maximum(p, np.finfo(float).tiny), seg)
+    if n < len(r):
+        p = np.concatenate([p, np.full(len(r) - n, p[-1])])
+    return r / p
+
+
 def process_frame(ref, surv, fs, lo_hz, *, cancel="eca-b", n_taps=64, n_batches=8,
                   clean_iters=32, max_delay_samples=300, max_doppler_hz=4000.0,
-                  self_amb=None, mask_kwargs=None, floor="range"):
+                  self_amb=None, mask_kwargs=None, floor="range", weight_segment=0):
     """One frame, start to finish: coherence -> cancellation -> CAF -> mask -> peak.
 
     `cancel` is "eca-b", "clean", or None. Cancellation runs on the
     surveillance channel only; the reference channel is left alone because it
-    is the model, not the thing being cleaned.
+    is the model, not the thing being cleaned. `weight_segment` > 0 applies
+    residual_power_weight (opt-in; see there for when it helps and hurts).
     """
     coh = coherence(ref, surv, fs=fs)
 
@@ -2330,6 +2540,8 @@ def process_frame(ref, surv, fs, lo_hz, *, cancel="eca-b", n_taps=64, n_batches=
     elif cancel is not None:
         raise ValueError(f"unknown cancel method {cancel!r} (use 'eca-b', 'clean' or None)")
 
+    if weight_segment:
+        surv_clean = residual_power_weight(surv_clean, weight_segment)
     caf_res = caf(ref, surv_clean, fs, max_delay_samples, max_doppler_hz)
     mask = build_detection_mask(caf_res, self_amb=self_amb, **(mask_kwargs or {}))
     det = peak_detection(caf_res, mask, lo_hz, floor=floor)
@@ -2463,6 +2675,46 @@ def run_self_tests(verbose=True):
            ms.loss_db[1] > 10 and ms.loss_db[1] > ms.loss_db[25] + 5,
            f"bin1 {ms.loss_db[1]:.1f} dB, bin25 {ms.loss_db[25]:.1f} dB, clear from {ms.clear_from}")
 
+    # --- capture metrics: leakage and injected echoes -----------------------------
+    rng_m = np.random.default_rng(13)
+    ref_m = 300 * (rng_m.standard_normal(200_000) + 1j * rng_m.standard_normal(200_000))
+    surv_m = (0.1 * 10 ** (5 / 20)) * ref_m + 3 * (rng_m.standard_normal(200_000)
+                                                   + 1j * rng_m.standard_normal(200_000))
+    lv = channel_levels(ref_m, surv_m, 1e6, gain_ref_db=18.0, gain_surv_db=23.0, frame_s=0.02)
+    sm = lv.summary()
+    _check("channel_levels: gain-corrected leakage, coherence and clipping on a known pair",
+           abs(sm["leakage_db"] + 20.0) < 0.3 and sm["coherence"] > 0.95 and sm["frames"] == 10
+           and sm["ref_clip_pct"] == 0.0,
+           f"leakage {sm['leakage_db']:+.2f} dB (true -20.00), coherence {sm['coherence']:.3f}")
+    clipped = channel_levels(np.clip(ref_m.real, -400, 400) + 0j, surv_m, 1e6, 18.0, 23.0, 0.02)
+    _check("channel_levels counts samples at full scale",
+           clipped.ref_clip_pct == 0.0 and clipped.ref_peak_dbfs < 0
+           and channel_levels(ref_m * 8, surv_m, 1e6, 18.0, 23.0, 0.02).ref_clip_pct > 1.0)
+    rng_e = np.random.default_rng(14)
+    ref_e = rng_e.standard_normal(200_000) + 1j * rng_e.standard_normal(200_000)
+    surv_e = 0.3 * (rng_e.standard_normal(200_000) + 1j * rng_e.standard_normal(200_000))
+    surv_e = inject_echo(ref_e, surv_e, 7, 120.0, -20.0, 1e6)
+    ce = caf(ref_e, surv_e, 1e6, max_delay_samples=16, max_doppler_hz=400.0)
+    ie, je = np.unravel_index(int(np.argmax(ce.magnitude)), ce.magnitude.shape)
+    _check("inject_echo puts the echo at its delay and Doppler",
+           ce.delay_samples[je] == 7 and abs(ce.doppler_hz[ie] - 120.0) <= ce.doppler_resolution_hz,
+           f"peak at delay {ce.delay_samples[je]}, {ce.doppler_hz[ie]:+.1f} Hz")
+
+    # --- residual power weighting (opt-in) ---------------------------------------
+    rng_w = np.random.default_rng(9)
+    x_w = rng_w.standard_normal(40_000) + 1j * rng_w.standard_normal(40_000)
+    seg_pow = lambda v: np.mean(np.abs(v.reshape(-1, 1000)) ** 2, axis=1)   # noqa: E731
+    flat = seg_pow(residual_power_weight(3.0 * x_w, 1000))
+    loud = np.arange(40_000) % 8000 < 2000                 # 25 % of the time 20 dB louder
+    pw = seg_pow(residual_power_weight(x_w * np.where(loud, 10.0, 1.0), 1000))
+    loud_seg = loud[::1000]
+    ratio = np.mean(pw[loud_seg]) / np.mean(pw[~loud_seg])
+    _check("residual_power_weight: steady power -> uniform rescale; a 20 dB louder stretch "
+           "is weighted ~20 dB DOWN (1/N); segment 0 = off",
+           flat.std() / flat.mean() < 0.1 and 0.005 < ratio < 0.02
+           and residual_power_weight(x_w, 0) is x_w,
+           f"loud/quiet power after weighting {10 * np.log10(ratio):+.1f} dB")
+
     # --- multi-target chains -----------------------------------------------------
     rng_ch = np.random.default_rng(5)
     fs_c, lo_c = 10e6, 1827.959e6
@@ -2494,6 +2746,17 @@ def run_self_tests(verbose=True):
     ch = link_chains(rows, tg, fs=fs_c, lo_hz=lo_c)
     _check("link_chains does not bridge a time gap",
            all(len(c) <= 13 for c in ch) and len(ch) >= 2, f"{[len(c) for c in ch]}")
+    # LTE frame line: a peak parked at +200 Hz (the 2026-10-02 road chains) is
+    # set aside; the two cars and a fast car ON the +300 Hz line are not.
+    rows_l = [r_ + [(23, 200.6, 18.0), car(900.0, -49.4, x)] for r_, x in zip(rows, tt)]
+    ch = link_chains(rows_l, tt, fs=fs_c, lo_hz=lo_c, doppler_res_hz=5.0)
+    targ, lte = split_lte_chains(ch)
+    on300 = [c for c in targ if abs(np.median([x[1] for x in c.cells]) - 300.0) < 10]
+    _check("link_chains sets aside a chain parked on an LTE frame line, keeps the cars",
+           len(lte) >= 1 and all(c.lte_line == 2 for c in lte)
+           and sum(len(c) >= 22 for c in targ) >= 3 and on300,
+           f"targets {[c.describe(fs_c) for c in targ[:3]]}; set aside "
+           f"{[c.describe(fs_c) for c in lte[:1]]}")
 
     # --- channel roles -------------------------------------------------------
     r = ChannelRoles(ref_chan=1, surv_chan=0)
@@ -2871,6 +3134,42 @@ def run_self_tests(verbose=True):
             conf.append(v.confirmed)
     _check("TBD keeps a real car crossing bins confirmed", np.mean(conf) >= 0.9,
            f"{np.mean(conf):.0%} of frames")
+
+    # LTE 10 ms frame lines (2026-10-02): on k x 100 Hz, only a range track
+    # that migrates as its Doppler requires is a target.
+    _check("migration_consistent: a held bin with one jittered frame does not 'migrate'",
+           not migration_consistent([21, 20, 21, 21, 21, 21, 21], np.arange(7) * 0.2, -200.6,
+                                    lo_t, 10e6)
+           and migration_consistent([20, 20, 21, 21, 21, 22, 22], np.arange(7) * 0.2, -200.6,
+                                    lo_t, 10e6))
+    _check("lte_frame_line: on/off the k x 100 Hz lines",
+           lte_frame_line(200.6, 5.0) == 2 and lte_frame_line(-301.0, 5.0) == -3
+           and lte_frame_line(230.0, 5.0) == 0 and lte_frame_line(95.0, 5.0) == 0
+           and lte_frame_line(3.0, 5.0) == 0 and lte_frame_line(200.6, None) == 0)
+    tbd_l = TrackBeforeDetect(n_frames=6, min_hits=4, snr_threshold_db=10.0)
+    tbd_l.set_kinematics(lo_t, 10e6)
+    tbd_l.doppler_res_hz = 5.0
+    for k in range(6):                      # parked on the +200 Hz line (the 5 ms sync)
+        v = tbd_l.update(Detection(23, 200.6, 25.0, 23 * bin_t, 33.0), t=0.2 * k)
+    _check("TBD REJECTS a peak parked on an LTE frame line (+200 Hz)",
+           not v.confirmed and "LTE" in v.reason, v.reason)
+    tbd_l.reset()
+    for k, d in enumerate((20, 21, 23, 27, 20, 23)):   # hopping delays at one line Doppler
+        v = tbd_l.update(Detection(d, -200.6, 25.0, d * bin_t, -33.0), t=0.2 * k)
+    _check("TBD REJECTS delay-hopping peaks on one LTE frame line (used to read 'moving')",
+           not v.confirmed and "LTE" in v.reason, v.reason)
+    tbd_l.reset()
+    for k in range(6):                      # the same steady peak OFF the line: unchanged
+        v = tbd_l.update(Detection(23, 230.0, 25.0, 23 * bin_t, 38.0), t=0.2 * k)
+    _check("...a steady peak OFF the lines (230 Hz) is still a slow target", v.confirmed,
+           v.reason)
+    tbd_l.reset()
+    for k in range(6):                      # a fast car ON the +300 Hz line, migrating
+        t = 0.2 * k
+        d = int(round((600.0 - 49.4 * t) / bin_t))
+        v = tbd_l.update(Detection(d, 300.9, 25.0, d * bin_t, 49.4), t=t)
+    _check("...and a car ON a line whose range migrates as its Doppler says is confirmed",
+           v.confirmed, v.reason)
 
     tbd.reset()
     for k in range(6):                      # a peak walking smoothly in delay+Doppler

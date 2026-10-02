@@ -48,7 +48,7 @@ def frame_peaks(burst_dir):
     notch = dsp.SHORT_RANGE_MASK_KWARGS["zero_doppler_hz"]
     n_batches = dsp.eca_b_max_batches(FRAME, fs, notch)
     usable = min(meta["total_samples"], meta.get("gapfree_samples_estimate") or meta["total_samples"])
-    self_amb, rows, coh, canc = None, [], [], []
+    self_amb, rows, coh, canc, dop_res = None, [], [], [], None
     for k in range(usable // FRAME):
         c0, c1, _ = dsp.load_capture(burst_dir, max_samples=FRAME, offset=k * FRAME)
         ref, surv = roles.split(c0, c1)
@@ -62,24 +62,30 @@ def frame_peaks(burst_dir):
         top = [c for c in dsp.top_cells(fr.caf, fr.mask.mask, n=TOP_N, floor="range")
                if abs(c[1]) > notch]
         rows.append(top)
-    return rows, float(np.median(coh)), float(np.median(canc)), fs, lo
+        dop_res = fr.caf.doppler_resolution_hz
+    return rows, float(np.median(coh)), float(np.median(canc)), fs, lo, dop_res
 
 
-def chains(rows, fs=10e6, lo_hz=None):
-    """Maximal chains, longest first (pcr_dsp.link_chains, shared with analyze)."""
+def chains(rows, fs=10e6, lo_hz=None, doppler_res_hz=None):
+    """Maximal chains, longest first (pcr_dsp.link_chains, shared with analyze).
+    With doppler_res_hz, chains parked on LTE frame lines are flagged."""
     times = [k * FRAME / fs for k in range(len(rows))]
     return dsp.link_chains(rows, times, fs=fs, lo_hz=lo_hz, min_len=MIN_CHAIN,
-                           delay_tol=MAX_DDELAY, doppler_tol_hz=MAX_DDOPPLER_HZ)
+                           delay_tol=MAX_DDELAY, doppler_tol_hz=MAX_DDOPPLER_HZ,
+                           doppler_res_hz=doppler_res_hz)
 
 
 def main():
     bursts = sys.argv[1:] or sorted(glob.glob("captures/burst_road*"))
     for b in bursts:
-        rows, coh, canc, fs, lo = frame_peaks(b.rstrip("/"))
-        cs = chains(rows, fs, lo)
+        rows, coh, canc, fs, lo, dop_res = frame_peaks(b.rstrip("/"))
+        cs, lte = dsp.split_lte_chains(chains(rows, fs, lo, dop_res))
         print(f"{b.rstrip('/').split('/')[-1]}  coherence {coh:.2f}  cancellation {canc:4.1f} dB  "
-              f"| chains >= {MIN_CHAIN} frames: {len(cs)}")
+              f"| chains >= {MIN_CHAIN} frames: {len(cs)}"
+              + (f"  (+{len(lte)} on LTE frame lines, set aside)" if lte else ""))
         for c in cs[:6]:
+            print(f"    {c.describe(fs)}")
+        for c in lte[:3]:
             print(f"    {c.describe(fs)}")
 
 
