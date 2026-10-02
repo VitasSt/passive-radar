@@ -26,6 +26,9 @@ import sys
 import time
 import tempfile
 
+import project_tmp
+project_tmp.use("test_calibration")   # temp files on the project drive, never the internal disk
+
 import numpy as np
 
 import bring_up as bu
@@ -140,6 +143,8 @@ def main():
     print("\nRESULT:", "PASS" if ok else "FAIL")
     app.destroy()
     SIM.uninstall()
+    if ok:
+        project_tmp.cleanup()
     return 0 if ok else 1
 
 

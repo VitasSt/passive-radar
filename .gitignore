@@ -7,3 +7,6 @@ __pycache__/
 # Tracked in the field report / CLAUDE.md instead of git.
 captures/
 graphify-out/
+
+# Temporary files (tests, scratch work) -- kept on the NVMe, never the internal disk.
+.tmp/

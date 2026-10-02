@@ -411,6 +411,8 @@ def selftest():
         ok &= bool(cond)
 
     print("gpx_truth self-test")
+    import project_tmp
+    project_tmp.use("gpx_truth")          # never the internal disk
     rng = np.random.default_rng(3)
     rig = (54.0, 25.0)
     lo, fs = 1827.959e6, 10e6
@@ -479,6 +481,8 @@ def selftest():
           res["observable"] + blind <= len(ft) and blind > 0,
           f"{blind} notch frames, {res['observable']} observable")
     print("ALL OK" if ok else "FAILURES")
+    if ok:
+        project_tmp.cleanup()
     return ok
 
 

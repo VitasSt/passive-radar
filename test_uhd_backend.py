@@ -34,6 +34,9 @@ import subprocess
 import sys
 import tempfile
 
+import project_tmp
+project_tmp.use("test_uhd_backend")   # temp files on the project drive, never the internal disk
+
 import numpy as np
 
 import bring_up as bu
@@ -467,6 +470,7 @@ def main():
         print(f"{len(failures)} FAILURE(S): " + "; ".join(failures))
         return 1
     print("test_uhd_backend: all checks passed")
+    project_tmp.cleanup()
     return 0
 
 

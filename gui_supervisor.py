@@ -259,6 +259,8 @@ def _selftest():
         ok &= bool(cond)
 
     print("gui_supervisor self-test")
+    import project_tmp
+    project_tmp.use("gui_supervisor")     # never the internal disk
     with tempfile.TemporaryDirectory() as tmp:
         fake = os.path.join(tmp, "fake_gui.py")
         with open(fake, "w") as f:
@@ -330,6 +332,8 @@ def _selftest():
           is_crash(134) and is_crash(-6) and not is_crash(-15) and not is_crash(-9)
           and not is_crash(0))
     print("ALL OK" if ok else "FAILURES")
+    if ok:
+        project_tmp.cleanup()
     return ok
 
 

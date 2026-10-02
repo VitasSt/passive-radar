@@ -20,10 +20,12 @@ Drives the UI from the Tk main thread via after(), like test_calibration.py.
 
 import json
 import os
-import shutil
 import sys
 import tempfile
 import time
+
+import project_tmp
+project_tmp.use("test_live")          # temp files on the project drive, never the internal disk
 
 import numpy as np
 
@@ -347,6 +349,21 @@ def main():
           and not os.path.exists(os.path.join(outdir, ddir, "capture_00000.npy"))
           and not tab.record_var.get())
 
+    # Opt-in reference conditioning: runs live, and the session says whether
+    # it applied or skipped itself (the simulator's signal does not repeat).
+    tab.label_var.set("condref")
+    tab.condition_ref_var.set(True)
+    ok = run_live(app, tab, [(0.0, tab.on_start), (4.0, tab.on_stop)], timeout=40)
+    tab.condition_ref_var.set(False)
+    cdir = [d for d in os.listdir(outdir) if d.endswith("_condref")][0]
+    cev = read_jsonl(os.path.join(outdir, cdir, "events.jsonl"))
+    cfr = read_jsonl(os.path.join(outdir, cdir, "frames.jsonl"))
+    cmeta = json.load(open(os.path.join(outdir, cdir, "session_meta.json")))
+    check("reference conditioning (opt-in) runs live and logs whether it applied",
+          ok and len(cfr) >= 2 and cmeta["params"].get("condition_ref") is True
+          and any("reference conditioning" in e["text"] for e in cev),
+          next((e["text"] for e in cev if "reference conditioning" in e["text"]), "no event"))
+
     app.destroy()
     SIM.uninstall()
     print()
@@ -355,9 +372,7 @@ def main():
         return 1
     print("test_live: all checks passed")
     # ~600 MB of simulated I/Q per run: kept for inspection on failure only.
-    # 42 forgotten runs (~25 GB) had filled the system disk below the GUI's
-    # 5 GB recording cutoff by 2026-10-02, which then failed this very test.
-    shutil.rmtree(outdir, ignore_errors=True)
+    project_tmp.cleanup()
     return 0
 
 
