@@ -64,32 +64,29 @@ Live frames have gaps between them. LibreSDR: a burst is gap-free for its
 first ~1.5-2.7 s (the laptop reads ~7.5 of the radio's 10 MSPS), hence 5 s
 bursts. B210: frames and bursts are gap-free (USB 3); any gap is counted.
 The display pauses during a burst. A dropped link or a board reboot
-reconnects by itself (6 tries over ~70 s, logged).
+reconnects by itself (6 tries over ~70 s, logged). If the B210 drops off
+USB and takes the GUI process with it, the GUI relaunches into the same
+live session once the board is back (a new session folder, which names the
+one that died).
 
 TODAY'S RUN ORDER
 -----------------
-The question today: do the new antennas improve clutter cancellation?
+The question today: does the radar see MY car, whose position the phone logs?
 
-0. B210 only: both antennas aimed at the tower together, then in Terminal
-             bring_up.py coherence  -> must say VERDICT: PASS (the board's
-             phase check, still open from 2026-09-30). Then aim for the test.
-1. baseline  nothing moving. Note coherence and the "cancellation" line.
-             Take 3 bursts (5 s each).
-2. GO/NO-GO  in Terminal (takes about a minute, no radio needed):
-               python3 bring_up.py analyze captures/burst_baseline_<time> --short-range
-             Write down the MEASURED GO/NO-GO line (sensitivity lost per bin);
-             the "predicted" one is pessimistic for a shielded antenna. Compare
-             only at the default frame length. MULTI-TARGET CHAINS = candidate
-             cars (several at once).
-3. car       drive AWAY from the tower's direction (backscatter). Both
-             directions, 20 / 30 / 50 km/h. Each pass: note = speed and
-             direction, Cmd+I, Cmd+B, Cmd+O.
-4. static    label static-3m / -6m / -10m: 30 s burst, person out -> in -> out,
-             Cmd+I / Cmd+O at each change.
-5. notes     site, tower bearing, antenna pointing, a photo.
-
-A clear screen at red coherence is the expected result, not a failed day.
-Record it anyway: it is the measurement.
+0. Power: a charger that keeps up with the laptop AND the B210. On 10-02 the
+             battery fell to 2 % while "charging", the CPU throttled and the
+             board dropped off USB.
+1. Antennas: both VERTICAL, high; reference at the tower, surveillance at the
+             lot/road. Coherence meter should sit near 0.9+ (V/V road: 0.99).
+             Horizontal heard other cells there (0.4). Don't mix the two.
+2. Write down the rig (phone GPS at the tripod) and the tower (from a map).
+3. Phone: start a GPX logger at 1 s; check its clock against the laptop's.
+4. Live Radar, label "lot". Drive straight passes at 25-30 km/h (>= 15) on
+             a stretch 45-70 deg off the tower line, as seen from the rig --
+             straight toward the tower is blind. Cmd+B during passes.
+5. Home:     python3 gpx_truth.py drive.gpx --rig LAT,LON --tower LAT,LON \
+               captures/live_<time>_lot captures/burst_lot_*
+             MATCH = the radar saw the car beyond chance.
 
 IF SOMETHING GOES WRONG
 -----------------------
@@ -99,7 +96,8 @@ B210 "fx3 is in state 5"        stock FPGA image was tried: replug the USB cable
 "Hardware busy"                 stop the Calibration/Diagnostics run first
 waterfall solid yellow/clipping re-run calibration (gain step)
 "capture failed" after retries  Stop, check the cable/power, Start again
-very low frames/s               keep Frame at 500000; keep Short range on
+very low frames/s               keep Frame at 500000; keep Short range on;
+                                check the laptop is charging (it throttles)
 
 AT HOME
 -------
@@ -108,3 +106,5 @@ The recordings stay in captures/ on this drive (not in git -- the only copy).
   python3 bring_up.py analyze captures/<dir> --short-range
   python3 bring_up.py static  captures/burst_static-3m_<time> --event-start S --event-end S
 analyze prints your marks with their times; use them for --event-start/-end.
+  python3 capture_metrics.py levels captures/capture_*     # leakage, coherence
+  python3 capture_metrics.py inject -60 captures/capture_* # which setup sees more
