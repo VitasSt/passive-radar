@@ -84,6 +84,8 @@ The question today: does the radar see MY car, whose position the phone logs?
 4. Live Radar, label "lot". Drive straight passes at 25-30 km/h (>= 15) on
              a stretch 45-70 deg off the tower line, as seen from the rig --
              straight toward the tower is blind. Cmd+B during passes.
+             Integration: 200 ms default; 400-800 ms (CPI menu) measured
+             +1.5..2.5 dB on saved data -- worth a few passes each.
 5. Home:     python3 gpx_truth.py drive.gpx --rig LAT,LON --tower LAT,LON \
                captures/live_<time>_lot captures/burst_lot_*
              MATCH = the radar saw the car beyond chance.
