@@ -2593,8 +2593,8 @@ def cmd_analyze(args):
     for c in target_chains[:8]:
         print(f"    {c.describe(fs)}")
     if lte_chains:
-        print(f"  set aside, {len(lte_chains)} on LTE 10 ms frame lines (k x 100 Hz) without the "
-              "range migration their Doppler implies -- frame structure:")
+        print(f"  set aside as fixed structure, {len(lte_chains)}: their range does not migrate as "
+              "their Doppler implies (on an LTE 10 ms frame line, k x 100 Hz, or held for long):")
         for c in lte_chains[:4]:
             print(f"    {c.describe(fs)}")
     if target_chains:

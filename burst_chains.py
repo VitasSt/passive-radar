@@ -82,7 +82,7 @@ def main():
         cs, lte = dsp.split_lte_chains(chains(rows, fs, lo, dop_res))
         print(f"{b.rstrip('/').split('/')[-1]}  coherence {coh:.2f}  cancellation {canc:4.1f} dB  "
               f"| chains >= {MIN_CHAIN} frames: {len(cs)}"
-              + (f"  (+{len(lte)} on LTE frame lines, set aside)" if lte else ""))
+              + (f"  (+{len(lte)} set aside as fixed structure)" if lte else ""))
         for c in cs[:6]:
             print(f"    {c.describe(fs)}")
         for c in lte[:3]:

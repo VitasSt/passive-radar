@@ -1237,6 +1237,7 @@ class Chain:
     times_s: list
     cells: list                 # (delay_samples, doppler_hz, snr_db) per frame
     lte_line: int = 0           # k: parked on the k x 100 Hz LTE frame line (not a target)
+    parked: bool = False        # held its range bin while its Doppler implies >= 2 bins of motion
 
     def __len__(self):
         return len(self.cells)
@@ -1249,7 +1250,8 @@ class Chain:
         d0, d1 = self.cells[0][0], self.cells[-1][0]
         f = np.median([c[1] for c in self.cells])
         line = (f"  [LTE frame line {self.lte_line * LTE_FRAME_RATE_HZ:+.0f} Hz, no range "
-                "migration: frame structure]" if self.lte_line else "")
+                "migration: frame structure]" if self.lte_line else
+                "  [range does not follow its Doppler: fixed structure]" if self.parked else "")
         return (f"t={self.times_s[0]:.2f}-{self.times_s[-1]:.2f} s x{len(self)}: delay {d0}->{d1} "
                 f"({d0 * delay_bin_m(fs):.0f}->{d1 * delay_bin_m(fs):.0f} m), "
                 f"{f:+.0f} Hz, peak {self.peak_snr_db:.1f} dB{line}")
@@ -1257,15 +1259,19 @@ class Chain:
     def to_dict(self):
         return {"frames": list(self.frames), "times_s": [float(t) for t in self.times_s],
                 "cells": [[int(d), float(f), float(s)] for d, f, s in self.cells],
-                "lte_line": int(self.lte_line)}
+                "lte_line": int(self.lte_line), "parked": bool(self.parked)}
 
 
-def top_cells(caf_res, mask, n=5, floor="range", guard=(2, 1)):
+def top_cells(caf_res, mask, n=5, floor="range", guard=(2, 1), guard_hz=10.0):
     """The n strongest eligible cells, (delay, doppler_hz, snr_db), strongest
     first. A (doppler, delay) guard window around each pick is excluded from
-    the next, so one target's spread does not fill the list."""
+    the next, so one target's spread does not fill the list. The Doppler guard
+    is at least `guard_hz` either side: at 800 ms frames (1.25 Hz cells) a
+    fixed 2-cell guard let one simulated car take two of the five places, and
+    the chain linker then reported it twice (2026-10-04)."""
     snr = snr_map_db(caf_res, mask, floor)
     m = np.where(np.isfinite(snr), snr, -np.inf)
+    gi = max(int(guard[0]), int(np.ceil(guard_hz / caf_res.doppler_resolution_hz)))
     out = []
     for _ in range(n):
         k = int(np.argmax(m))
@@ -1273,7 +1279,7 @@ def top_cells(caf_res, mask, n=5, floor="range", guard=(2, 1)):
         if not np.isfinite(m[i, j]):
             break
         out.append((int(caf_res.delay_samples[j]), float(caf_res.doppler_hz[i]), float(m[i, j])))
-        m[max(0, i - guard[0]):i + guard[0] + 1, max(0, j - guard[1]):j + guard[1] + 1] = -np.inf
+        m[max(0, i - gi):i + gi + 1, max(0, j - guard[1]):j + guard[1] + 1] = -np.inf
     return out
 
 
@@ -1327,26 +1333,46 @@ def link_chains(rows, times_s, *, fs, lo_hz=None, min_len=4, delay_tol=1,
                 frames.append(i)
             if len(cells) >= min_len:
                 chains.append(Chain(frames, [float(t[f]) for f in frames], cells))
-    chains.sort(key=lambda c: -len(c))
-    kept, used = [], set()
-    for c in chains:                       # drop chains that are tails of longer ones
-        key = set(zip(c.frames, c.cells))
-        if key <= used:
+    chains.sort(key=lambda c: (-len(c), -c.peak_snr_db))
+    kept, used = [], {}                     # frame index -> cells of kept chains
+    for c in chains:
+        # Drop tails and near-copies of longer chains: a chain that sits within
+        # the linking tolerances of an already-kept chain on at least half its
+        # frames is the same target (at 800 ms frames a car's peak straddling
+        # two delay bins produced a 12-frame copy of its 15-frame chain).
+        shared = sum(1 for f, cell in zip(c.frames, c.cells)
+                     if any(abs(cell[0] - u[0]) <= delay_tol + 0.5
+                            and abs(cell[1] - u[1]) <= doppler_tol_hz
+                            for u in used.get(f, ())))
+        if shared >= 0.5 * len(c):
             continue
         kept.append(c)
-        used |= key
-    if doppler_res_hz and lo_hz:
+        for f, cell in zip(c.frames, c.cells):
+            used.setdefault(f, []).append(cell)
+    if lo_hz:
         for c in kept:
             f = float(np.median([x[1] for x in c.cells]))
-            k = lte_frame_line(f, doppler_res_hz)
-            if k and not migration_consistent([x[0] for x in c.cells], c.times_s, f, lo_hz, fs):
+            delays = [x[0] for x in c.cells]
+            moves = migration_consistent(delays, c.times_s, f, lo_hz, fs)
+            k = lte_frame_line(f, doppler_res_hz) if doppler_res_hz else 0
+            if k and not moves:
                 c.lte_line = k
+            # Any Doppler: frame to frame the linker only asks for +/-1 bin of
+            # the predicted step, so a long chain can hold one bin while its
+            # own Doppler says it should have crossed several. At 800 ms frames
+            # a simulator artefact did that for 13 s at +81 Hz (6 bins implied).
+            pred = abs(float(range_rate_for_doppler_m_s(f, lo_hz))
+                       * (c.times_s[-1] - c.times_s[0]) / delay_bin_m(fs))
+            if pred >= 2.0 and not moves:
+                c.parked = True
     return kept
 
 
 def split_lte_chains(chains):
-    """(target-like chains, chains parked on LTE frame lines)."""
-    return [c for c in chains if not c.lte_line], [c for c in chains if c.lte_line]
+    """(target-like chains, chains set aside as fixed structure: parked on an
+    LTE frame line, or not migrating in range as their Doppler requires)."""
+    return ([c for c in chains if not (c.lte_line or c.parked)],
+            [c for c in chains if c.lte_line or c.parked])
 
 
 # =============================================================================
@@ -2897,6 +2923,18 @@ def run_self_tests(verbose=True):
            and residual_power_weight(x_w, 0) is x_w,
            f"loud/quiet power after weighting {10 * np.log10(ratio):+.1f} dB")
 
+    # --- top_cells: one target, one place in the list, at any resolution -------------
+    dop_t = np.arange(-400, 400, 1.25)
+    mag_t = np.ones((len(dop_t), 32)) * (1 + 0.01 * np.random.default_rng(31).random((len(dop_t), 32)))
+    mag_t[np.abs(dop_t - 55) <= 5, 21] = 50.0          # a car spread over ~9 cells
+    mag_t[np.abs(dop_t + 120) <= 1, 9] = 20.0          # and a weaker second target
+    caf_t = CafResult(mag_t, dop_t, np.arange(32), 10e6, 0.8)
+    tc = top_cells(caf_t, np.ones_like(mag_t, dtype=bool), n=5)
+    _check("top_cells: a car spread over 9 fine Doppler cells takes ONE place; the 2nd target is next",
+           tc[0][0] == 21 and tc[1][0] == 9 and abs(tc[1][1] + 120) <= 1.5
+           and sum(1 for c in tc if c[0] == 21 and abs(c[1] - 55) <= 6) == 1,
+           f"{[(c[0], round(c[1], 1)) for c in tc[:3]]}")
+
     # --- multi-target chains -----------------------------------------------------
     rng_ch = np.random.default_rng(5)
     fs_c, lo_c = 10e6, 1827.959e6
@@ -2926,6 +2964,15 @@ def run_self_tests(verbose=True):
     tg = tt.copy()
     tg[12:] += 2.0                                   # a gap, as between live frames
     ch = link_chains(rows, tg, fs=fs_c, lo_hz=lo_c)
+    dup_rows = []
+    for x in np.arange(15) * 0.8:                   # 9 m/s closing = +55 Hz, on a bin boundary
+        d0 = int(round((750.0 - 9.0 * x) / delay_bin_m(fs_c)))
+        dup_rows.append([(d0, 9.0 / lam, 30.0), (d0 - 1, 9.0 / lam, 25.0)] + noise_cells(2))
+    ch_d = link_chains(dup_rows, np.arange(15) * 0.8, fs=fs_c, lo_hz=lo_c, doppler_res_hz=1.25)
+    _check("link_chains reports a target straddling two delay bins ONCE (no near-copy chain)",
+           sum(1 for c in ch_d if abs(np.median([x[1] for x in c.cells]) - 9.0 / lam) < 3) == 1
+           and not ch_d[0].parked,
+           f"{[c.describe(fs_c) for c in ch_d[:3]]}")
     _check("link_chains does not bridge a time gap",
            all(len(c) <= 13 for c in ch) and len(ch) >= 2, f"{[len(c) for c in ch]}")
     # LTE frame line: a peak parked at +200 Hz (the 2026-10-02 road chains) is
@@ -2934,6 +2981,18 @@ def run_self_tests(verbose=True):
     ch = link_chains(rows_l, tt, fs=fs_c, lo_hz=lo_c, doppler_res_hz=5.0)
     targ, lte = split_lte_chains(ch)
     on300 = [c for c in targ if abs(np.median([x[1] for x in c.cells]) - 300.0) < 10]
+    t_h = np.arange(25) * 0.8                                 # 800 ms frames, 19 s
+    rows_h = [noise_cells(3) + [(26, 81.0 + rng_ch.normal(0, 1), 18.0), car(700.0, -9.0, x)]
+              for x in t_h]
+    ch_h = link_chains(rows_h, t_h, fs=fs_c, lo_hz=lo_c, doppler_res_hz=1.25)
+    targ_h, aside_h = split_lte_chains(ch_h)
+    f_car = 9.0 / lam
+    _check("link_chains sets aside a chain that holds one bin for 19 s at +81 Hz (11 bins implied); "
+           "a slow car crossing bins stays",
+           any(c.parked and abs(np.median([x[1] for x in c.cells]) - 81) < 3 for c in aside_h)
+           and any(abs(np.median([x[1] for x in c.cells]) - f_car) < 4 and len(c) >= 20
+                   and not c.parked for c in targ_h),
+           f"targets {[c.describe(fs_c) for c in targ_h[:2]]}; aside {[c.describe(fs_c) for c in aside_h[:2]]}")
     _check("link_chains sets aside a chain parked on an LTE frame line, keeps the cars",
            len(lte) >= 1 and all(c.lte_line == 2 for c in lte)
            and sum(len(c) >= 22 for c in targ) >= 3 and on300,

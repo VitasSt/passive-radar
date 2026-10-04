@@ -3208,8 +3208,11 @@ class LiveRadarTab(ttk.Frame):
 
     # -- settings -----------------------------------------------------------
     #: integration presets: label -> (seconds, raw I/Q recorded every Nth frame)
+    #: 800 ms added 2026-10-04: on gap-free B210 data, 400-800 ms gave a real
+    #: (Doppler-drifting) car +1.5..2.5 dB of margin over 200 ms; 1.6 s smears it.
     CPI_PRESETS = {"50 ms (20 Hz)": (0.05, 1), "100 ms (10 Hz)": (0.10, 1),
-                   "200 ms (5 Hz)": (0.20, 4), "400 ms (2.5 Hz)": (0.40, 8)}
+                   "200 ms (5 Hz)": (0.20, 4), "400 ms (2.5 Hz)": (0.40, 8),
+                   "800 ms (1.25 Hz)": (0.80, 16)}
 
     def _on_cpi(self):
         """Apply an integration preset: frame length, raw-recording interval

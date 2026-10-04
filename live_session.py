@@ -86,24 +86,12 @@ def top_peaks(frame, n=5, floor="range"):
     threshold tuning be developed at home from the log alone, without having
     recorded the I/Q.
     """
-    caf_res, mask = frame.caf, frame.mask.mask
-    snr = dsp.snr_map_db(caf_res, mask, floor)     # same floor as the detector
-    scored = np.isfinite(snr)
-    if not scored.any():
-        return []
-    flat = snr.ravel()
-    k = min(n, int(scored.sum()))
-    idx = np.argpartition(flat, -k)[-k:]
-    idx = idx[np.argsort(flat[idx])[::-1]]
-    bin_m = dsp.delay_bin_m(caf_res.fs)
-    out = []
-    for flat_i in idx:
-        i, j = np.unravel_index(int(flat_i), snr.shape)
-        d = int(caf_res.delay_samples[j])
-        out.append({"delay": d, "range_m": d * bin_m,
-                    "doppler_hz": float(caf_res.doppler_hz[i]),
-                    "snr_db": float(snr[i, j])})
-    return out
+    # dsp.top_cells (same floor as the detector) keeps a guard window around
+    # each pick. Until 2026-10-04 this took the n highest cells outright, so
+    # one strong target could fill the whole list with its own neighbours.
+    bin_m = dsp.delay_bin_m(frame.caf.fs)
+    return [{"delay": d, "range_m": d * bin_m, "doppler_hz": f, "snr_db": s}
+            for d, f, s in dsp.top_cells(frame.caf, frame.mask.mask, n=n, floor=floor)]
 
 
 class LiveSession:

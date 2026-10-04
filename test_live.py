@@ -293,6 +293,55 @@ def main():
     tab.cpi_var.set("50 ms (20 Hz)")
     tab._on_cpi()
 
+    # --- 2d. 800 ms integration: the trackers at 1.25 frames/s ------------------
+    print("\n800 ms integration with the simulated car")
+    tab.cpi_var.set("800 ms (1.25 Hz)")
+    tab._on_cpi()
+    check("800 ms preset: 8 M samples, raw I/Q every 16th frame, ECA-B capped at 18 batches",
+          tab.param_vars["frame_len"].get() == "8000000" and tab.record_every_var.get() == "16"
+          and tab.param_vars["batches"].get() == "18",
+          f"{tab.param_vars['frame_len'].get()}, every {tab.record_every_var.get()}, "
+          f"{tab.param_vars['batches'].get()} batches")
+    tab.label_var.set("cpi800")
+    RADIO.add_target(TARGET_RANGE_M, TARGET_RDOT, amp=0.03)
+    ok = run_live(app, tab, [(0.0, tab.on_start), (16.0, tab.on_stop)], timeout=90)
+    edir = os.path.join(outdir, [d for d in os.listdir(outdir) if d.endswith("_cpi800")][0])
+    efr = read_jsonl(os.path.join(edir, "frames.jsonl"))
+    late = [f for f in efr if f["t_rel"] > 4 and f["det"]]
+    fd_true = RADIO.target_truth()[1]
+    print(f"  {len(efr)} frames; median {np.median([f['proc_ms'] for f in efr]):.0f} ms processing")
+    check("800 ms frames run and are logged", ok and len(efr) >= 6, f"{len(efr)} frames")
+    check("1.25 Hz Doppler cells put the car within ~1.5 cells of its true Doppler",
+          len(late) > 0 and all(abs(f["det"]["doppler_hz"] - fd_true) <= 2.0 for f in late),
+          f"{[round(f['det']['doppler_hz'], 2) for f in late]} vs {fd_true:.2f} Hz")
+    kl = efr[-1]["kf"]
+    check("Kalman confirms the car at 0.8 s frame spacing, range rate within 0.5 m/s",
+          kl["status"] in ("confirmed", "coasting") and kl["range_rate_m_s"] is not None
+          and abs(kl["range_rate_m_s"] - TARGET_RDOT) < 0.5,
+          f"{kl['status']}, {kl['range_rate_m_s']}")
+    tbd_late = [f["tbd"]["confirmed"] for f in efr if f["t_rel"] > 5]
+    check("TBD lights TARGET on the car at 800 ms frames",
+          tbd_late and np.mean(tbd_late) >= 0.5,
+          f"{sum(tbd_late)}/{len(tbd_late)}; last: {efr[-1]['tbd']['reason']}")
+    rows = [[(c["delay"], c["doppler_hz"], c["snr_db"]) for c in (f.get("top") or [])]
+            for f in efr]
+    ch = dsp.link_chains(rows, [f["t_rel"] for f in efr], fs=10e6, lo_hz=app.cfg.lo,
+                         doppler_tol_hz=15.0, doppler_res_hz=1.25)
+    on_car = [c for c in ch if abs(np.median([x[1] for x in c.cells]) - fd_true) < 3]
+    targ, aside = dsp.split_lte_chains(ch)
+    check("the multi-target chain linker follows the car at 800 ms frames, once",
+          sum(1 for c in targ if abs(np.median([x[1] for x in c.cells]) - fd_true) < 3) == 1,
+          f"{[c.describe(10e6) for c in ch[:3]]}")
+    # Short chains (4-5 frames, ~4 s) at low Doppler predict < 2 bins of motion,
+    # so nothing can prove them fixed; the simulator's repeating noise block
+    # occasionally makes one. Long ones it must set aside.
+    check("...and no other LONG chain survives as a target (simulator structure is set aside)",
+          all(abs(np.median([x[1] for x in c.cells]) - fd_true) < 3 or len(c) < len(efr) / 2
+              for c in targ),
+          f"targets {[c.describe(10e6) for c in targ]}")
+    tab.cpi_var.set("50 ms (20 Hz)")
+    tab._on_cpi()
+
     # --- 4b. replay transport: pause, step, scrub, resume ----------------------
     print("\nReplay transport controls")
     tab.speed_var.set("max")
