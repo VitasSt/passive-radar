@@ -19,7 +19,7 @@ patched, to hand back a SimRadio instead of a network context.
 WHAT IT MODELS (matching the 2026-09-19 rig):
   * chan0 = surveillance, chan1 = reference -- the confirmed wiring
   * a wideband LTE-like block at a configurable carrier, noise elsewhere
-  * per-channel gain, and hard ADC clipping at +/-2047 counts
+  * per-channel gain, integer ADC counts, and hard clipping at +/-2047
   * a reference antenna that can be "unplugged"
   * optionally, an illuminator whose power SWINGS from capture to capture
     (power_swing_db), as the 2026-09-30 tower did by 10-18 dB -- off by
@@ -183,13 +183,21 @@ class SimRadio:
                 ph = np.exp(2j * np.pi * fd * (n0 + np.arange(n)) / self._sample_rate)
                 surv = surv + self.target["amp"] * base[(idx - d) % BASE_N] * ph
         if not self.ref_connected:
-            ref = indep[sl] * 1e-3            # antenna off: just receiver noise
+            # Antenna off: just receiver noise, ~1 count RMS at gain 18 (the
+            # B210 read -61 dBFS with RX1 unplugged) -- never exact zeros.
+            ref = indep[sl] * 0.03
 
         def to_counts(x, gain_db):
+            # Integers, like a real ADC (and complex64, like the B210 and
+            # LibreSDR read paths), so an int16 recording holds exactly the
+            # samples the live path processed. Unrounded floats let replay
+            # differ from live by ~1e-4 in coherence and flip near-tie peaks.
             scale = 10 ** ((gain_db - 40.0) / 20) * 300
             y = x * scale
-            return (np.clip(y.real, -bu.FULL_SCALE, bu.FULL_SCALE)
-                    + 1j * np.clip(y.imag, -bu.FULL_SCALE, bu.FULL_SCALE))
+            out = np.empty(len(y), dtype=np.complex64)
+            out.real = np.clip(np.round(y.real), -bu.FULL_SCALE, bu.FULL_SCALE)
+            out.imag = np.clip(np.round(y.imag), -bu.FULL_SCALE, bu.FULL_SCALE)
+            return out
 
         # chan0 = surveillance, chan1 = reference -- the confirmed wiring
         return to_counts(surv, self._g0), to_counts(ref, self._g1)
