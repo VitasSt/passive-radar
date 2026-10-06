@@ -13,10 +13,11 @@ START
 2. Double-click `field_day.command`. It runs the preflight check (`doctor`),
    then opens this GUI with the right Python and keeps the Mac awake.
    Board not answering? The Terminal window prints the network fix.
-   FIRST TIME WITH THE 2026-09-29 SOFTWARE (long frames are untested on
-   the board): in Terminal, `python3 bring_up.py livecheck` (~1 minute).
-   It shows which Integration presets read gap-free on this laptop. Use
-   only those.
+   Optional (~1 minute, board connected, GUI closed): which Integration
+   presets read gap-free on this laptop --
+   /opt/homebrew/Caskroom/miniforge/base/envs/gr/bin/python3 bring_up.py livecheck
+   (plain `python3` here has no UHD). On 2026-09-30 the B210 read every
+   preset up to 400 ms with 0 overflows.
 3. Calibration tab -> "Start guided calibration". Do what each prompt says,
    then click DONE. Take your time on aiming the reference antenna.
    Let it re-tune the gains: the new antennas are far hotter than the old.
@@ -45,8 +46,9 @@ Waterfall         is the LTE signal there, on both channels?
 What a car looks like: a blob at non-zero Doppler whose sign flips with
 direction. The right axis shows bistatic closing rate, up to 2x the car's
 speed when it drives straight at or away from the rig with the tower behind
-you: a 30 km/h car -> up to ~100 Hz. Slower than ~13 km/h is inside the
-grey notch and cannot be seen.
+you: a 30 km/h car -> up to ~100 Hz, and below ~13 km/h it is inside the
+grey +/-45 Hz notch. Crossing side-on it is far less (see the run order):
+a passing car needs 40-50 km/h to clear the notch.
 
 RECORDING (automatic)
 ---------------------
@@ -81,11 +83,18 @@ The question today: does the radar see MY car, whose position the phone logs?
              Horizontal heard other cells there (0.4). Don't mix the two.
 2. Write down the rig (phone GPS at the tripod) and the tower (from a map).
 3. Phone: start a GPX logger at 1 s; check its clock against the laptop's.
-4. Live Radar, label "lot". Drive straight passes at 25-30 km/h (>= 15) on
-             a stretch 45-70 deg off the tower line, as seen from the rig --
-             straight toward the tower is blind. Cmd+B during passes.
+4. Live Radar, label "lot". Drive straight passes at 40-50 km/h on a
+             stretch 45-70 deg off the tower line, as seen from the rig --
+             straight toward the tower is blind. Side-on, Doppler is only
+             v*sin(angle)/lambda: 30 km/h gives 36-48 Hz, at or inside the
+             45 Hz notch (25 km/h: always inside); 40 km/h gives 48-64 Hz,
+             50 km/h 60-80 Hz. Plan the route at home with
+             `gpx_truth.py route.gpx --rig .. --tower ..` (predictions only).
+             Cmd+B during passes.
              Integration: 200 ms default; 400-800 ms (CPI menu) measured
-             +1.5..2.5 dB on saved data -- worth a few passes each.
+             +1.5..2.5 dB on saved data -- worth a few passes each. The menu
+             and the window fields are locked while streaming: Stop, change,
+             Start.
 5. Home:     python3 gpx_truth.py drive.gpx --rig LAT,LON --tower LAT,LON \
                captures/live_<time>_lot captures/burst_lot_*
              MATCH = the radar saw the car beyond chance.
@@ -98,8 +107,18 @@ B210 "fx3 is in state 5"        stock FPGA image was tried: replug the USB cable
 "Hardware busy"                 stop the Calibration/Diagnostics run first
 waterfall solid yellow/clipping re-run calibration (gain step)
 "capture failed" after retries  Stop, check the cable/power, Start again
-very low frames/s               keep Frame at 500000; keep Short range on;
-                                check the laptop is charging (it throttles)
+"processing failed on 3 frames  note the message (also in the Terminal), Start
+ in a row"                      again; single bad frames are skipped and logged
+"Burst FAILED ... reconnecting" the link dropped mid-burst; it reconnects by
+                                itself -- take the burst again
+Calibration "Phase check did    the receiver is fine (coherence >= 0.9 proves it);
+ not pass -- but the receiver   CONTINUE ANYWAY
+ IS coherent"
+very low frames/s               check the laptop is charging (it throttles);
+                                keep Short range on; a shorter Integration
+                                preset processes faster
+Quitting                        window close, Cmd+Q and Ctrl+C in the Terminal
+                                all close the live session cleanly
 
 AT HOME
 -------
