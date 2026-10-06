@@ -47,7 +47,8 @@ def frame_peaks(burst_dir):
     fs, lo = meta["sample_rate_hz"], meta["lo_hz"]
     notch = dsp.SHORT_RANGE_MASK_KWARGS["zero_doppler_hz"]
     n_batches = dsp.eca_b_max_batches(FRAME, fs, notch)
-    usable = min(meta["total_samples"], meta.get("gapfree_samples_estimate") or meta["total_samples"])
+    gf = meta.get("gapfree_samples_estimate")       # a measured 0 means "gap at once", not unknown
+    usable = meta["total_samples"] if gf is None else min(meta["total_samples"], int(gf))
     self_amb, rows, coh, canc, dop_res = None, [], [], [], None
     for k in range(usable // FRAME):
         c0, c1, _ = dsp.load_capture(burst_dir, max_samples=FRAME, offset=k * FRAME)

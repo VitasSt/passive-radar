@@ -1438,8 +1438,21 @@ def cmd_coherence(args):
     t0 = time.time()
     ch0, ch1 = capture_samples(sdr, n_samples)
     elapsed = time.time() - t0
+    gaps = rx_gap_report(sdr)            # B210: measured; None on the LibreSDR
     print(f"Capture done in {elapsed:.2f} s wall clock "
           f"({n_samples/elapsed/1e6:.2f} MSPS effective, vs {fs/1e6:.2f} MSPS requested)")
+    gap_meta = {}
+    if gaps is not None:
+        first_gap = getattr(sdr, "last_first_gap", None)
+        gapfree = n_samples if first_gap is None else min(int(first_gap), n_samples)
+        gap_meta = {"backend": "uhd", "overflows": gaps["overflows"],
+                    "dropped_samples": gaps["dropped_samples"],
+                    "gapfree_samples_estimate": int(gapfree), "gapfree_measured": True}
+        if gaps["overflows"] or gaps["dropped_samples"]:
+            print(f"  WARNING: {gaps['overflows']} overflow(s), {gaps['dropped_samples']:,} "
+                  f"samples dropped (measured by UHD); gap-free for the first "
+                  f"{gapfree / fs:.2f} s. The phase check is unaffected (shared LO), but "
+                  "`analyze` stays inside the gap-free prefix.")
 
     sidecar_meta = {
         "timestamp": datetime.datetime.now().isoformat(),
@@ -1455,6 +1468,7 @@ def cmd_coherence(args):
         # Recorded so a capture can never again be ambiguous about which
         # stream was the reference and which the surveillance channel.
         "channel_roles": roles.to_dict(),
+        **gap_meta,
     }
     files, sidecar_path = write_chunked_capture(
         outdir, ch0, ch1, sidecar_meta, max_file_bytes=args.max_file_bytes,
@@ -1760,7 +1774,8 @@ def cmd_doctor(args):
         s = load_session(args.outdir)
         if not s:
             return True, "no saved session yet (run sweep + gains to create one)"
-        bits = [f"{k}={s[k]:g}" for k in ("lo", "gain0", "gain1") if k in s]
+        bits = ([f"lo={float(s['lo']) / 1e6:.6f} MHz"] if "lo" in s else []) + \
+               [f"{k}={s[k]:g}" for k in ("gain0", "gain1") if k in s]
         roles = dsp.ChannelRoles.from_dict(s.get("channel_roles"))
         return True, f"{', '.join(bits)}; {roles.describe()}"
 
@@ -2116,6 +2131,11 @@ def cmd_capture(args):
                        args.gain0, args.gain1, roles=roles)
     fs = cfg["sample_rate_hz"]
     n_samples = int(round(args.duration * fs))
+    if is_uhd(sdr) and n_samples * CAPTURE_DTYPE.itemsize > UHD_RAM_CAPTURE_BYTES:
+        print(f"\nNOTE: {args.duration:g} s is longer than the "
+              f"{UHD_RAM_CAPTURE_BYTES / CAPTURE_DTYPE.itemsize / fs:.1f} s the B210 receives "
+              "into RAM, so it streams to disk while receiving -- which overflowed to the "
+              "external drive on 2026-09-30 (0.43 s lost in 5 s). Shorter captures avoid it.")
 
     # A quick coherence reading before committing. This is the check that would
     # have reframed the whole 2026-09-19 afternoon: it takes a fraction of a
@@ -2310,6 +2330,7 @@ def cmd_analyze(args):
     # frame that straddled a gap would correlate across a time jump, so the
     # frame length is the recorded one, and frame times are the recorded ones.
     frame_times = None
+    frame_offsets = None                 # live recordings: the recorded frames' own offsets
     if meta.get("contiguous") is False:
         rec_len = meta.get("frame_len")
         if not rec_len:
@@ -2321,10 +2342,27 @@ def cmd_analyze(args):
                 f"with gaps between them; --frame-samples {frame:,} would straddle a gap. "
                 "Drop the flag (the recorded length is used automatically).")
         frame = int(rec_len)
-        frame_times = [float(fr["t_rel"]) for fr in meta["frames"]]
-        print(f"  LIVE recording: {len(frame_times)} separate {frame:,}-sample frames with "
+        recorded = meta["frames"]
+        print(f"  LIVE recording: {len(recorded)} separate {frame:,}-sample frames with "
               "gaps between them; using the recorded frame length and times")
-    n_frames = min(int(args.frames), max(1, total // frame))
+        # A frame the live view flagged (B210 overflow inside it / LibreSDR read
+        # behind the queue) is two pieces spliced together: 14 of road-V's 87.
+        import live_session
+        flags = live_session.live_gap_flags(args.capture, meta)
+        keep = [fr for fr, bad in zip(recorded, flags) if args.include_gaps or not bad]
+        if len(keep) < len(recorded):
+            print(f"  {len(recorded) - len(keep)} of them were flagged live with a receive gap "
+                  "INSIDE the frame -- skipped (--include-gaps to analyse them anyway)")
+        if not keep:
+            raise BringUpError(f"Every recorded frame of {args.capture!r} was flagged with a "
+                               "receive gap (--include-gaps to analyse them anyway).")
+        frame_times = [float(fr["t_rel"]) for fr in keep]
+        frame_offsets = [int(fr["offset"]) for fr in keep]
+    # Every frame by default: --frames 20 used to cover only the first 2 s of a
+    # 5 s burst, or the first ~minute of a live session -- passes after that
+    # were never looked at.
+    available = len(frame_offsets) if frame_offsets else max(1, total // frame)
+    n_frames = available if args.frames is None else min(int(args.frames), available)
     # Captures from the fast reader record how much of their start is
     # gap-free (the host reads ~6.5-8.7 of the radio's 10 MSPS). Frames past
     # that may contain dropped buffers -- a Doppler-smeared CAF that looks
@@ -2363,7 +2401,8 @@ def cmd_analyze(args):
             args.batches = cap
 
     # --- self-ambiguity, once per capture ---------------------------------
-    ch0, ch1, _ = dsp.load_capture(args.capture, max_samples=frame)
+    ch0, ch1, _ = dsp.load_capture(args.capture, max_samples=frame,
+                                   offset=frame_offsets[0] if frame_offsets else 0)
     ref, surv = roles.split(ch0, ch1)
     cond_drift = None
     if args.condition_ref:
@@ -2395,8 +2434,10 @@ def cmd_analyze(args):
     print("  that reads ILLUMINATOR but masked=no still competes for the frame peak.")
 
     # --- per-frame chain ---------------------------------------------------
-    tbd = dsp.TrackBeforeDetect(n_frames=max(4, n_frames), min_hits=max(3, n_frames // 2),
-                                snr_threshold_db=args.snr_threshold)
+    # The Live tab's window (6 frames, 4 hits), not one that grows with the
+    # number of frames analysed: over a whole 50-frame burst that needed 25
+    # hits, so a car present for 2 s could never confirm.
+    tbd = dsp.TrackBeforeDetect(n_frames=6, min_hits=4, snr_threshold_db=args.snr_threshold)
     tbd.set_kinematics(lo_hz, fs)
     tbd_scaled = False
     kf = None
@@ -2491,7 +2532,8 @@ def cmd_analyze(args):
     skirt_losses = []
     verdict = None
     for i in range(n_frames):
-        ch0, ch1, _ = dsp.load_capture(args.capture, max_samples=frame, offset=i * frame)
+        ch0, ch1, _ = dsp.load_capture(args.capture, max_samples=frame,
+                                       offset=frame_offsets[i] if frame_offsets else i * frame)
         ref, surv = roles.split(ch0, ch1)
         fr = dsp.process_frame(
             ref, surv, fs, lo_hz,
@@ -2554,11 +2596,24 @@ def cmd_analyze(args):
 
     print()
     print("=" * 70)
-    if verdict and verdict.confirmed:
-        print(f"TRACK CONFIRMED: {verdict.reason}")
-        print("  A peak that persists AND moves smoothly across frames. This is the one")
-        print("  pattern the 2026-09-19 artifacts could not produce -- every one of them sat")
-        print("  at a fixed delay/Doppler. Worth following up.")
+    hit_t = [r["t_s"] for r in rows if r["tbd_confirmed"]]
+    if hit_t:
+        print(f"TBD TARGET in {len(hit_t)} of {len(rows)} frames (t = {hit_t[0]:.2f} .. "
+              f"{hit_t[-1]:.2f} s, the 'HIT' rows) -- the Live tab's TARGET test (6 frames, 4 hits).")
+        if verdict and verdict.confirmed:
+            print(f"  last frame: {verdict.reason}")
+        if tbd.max_doppler_step > 150.0:
+            # The target-free 2026-09-19 capture lights 96 of 300 frames here.
+            print(f"  CAUTION: in this +/-{args.max_doppler:g} Hz window TBD lets the Doppler jump "
+                  f"{tbd.max_doppler_step:.0f} Hz between")
+            print("  frames (15 % of the span) -- too loose to tell a target from clutter (open")
+            print("  item since 2026-09-28). Judge by the MULTI-TARGET CHAINS below, or rerun with")
+            print("  --short-range for cars.")
+        else:
+            print("  A peak that persists AND moves smoothly across frames: the pattern the")
+            print("  2026-09-19 artifacts could not produce. A pointer, not yet a detection -- TARGET")
+            print("  lit 1.6-8.5 % of empty-sky frames on 2026-09-28. Check the chains below, the")
+            print("  empty-scene controls and, with a GPS log, gpx_truth.py.")
     else:
         print(f"NO CONFIRMED TRACK: {verdict.reason if verdict else 'no frames analysed'}")
         print("  Single-frame peaks above threshold are expected and are not detections --")
@@ -2644,6 +2699,7 @@ def cmd_analyze(args):
             "self_ambiguity_hot_bins": {int(d): float(prof[d]) for d in sorted(hot)},
             "frames": rows,
             "track_confirmed": bool(verdict.confirmed) if verdict else False,
+            "tbd_target_frames": len(hit_t),
             "track_reason": verdict.reason if verdict else None,
             "chains": [c.to_dict() for c in chains],
             "measured_skirt": ({"loss_db": [float(x) for x in measured.loss_db],
@@ -2670,6 +2726,11 @@ def cmd_static(args):
     with open(meta_path) as f:
         meta = json.load(f)
 
+    if meta.get("contiguous") is False:
+        raise BringUpError(
+            f"{args.capture!r} is a Live Radar recording: separate frames with GAPS between "
+            "them, so its sample count is not a time axis and --event-start/--event-end "
+            "would land on the wrong data. Run static on a burst (Cmd+B) or a capture.")
     fs = float(meta["sample_rate_hz"])
     total = int(meta["total_samples"])
     roles = dsp.capture_roles(meta, args.ref_chan)
@@ -2745,6 +2806,11 @@ def cmd_static(args):
     print(f"Saved: {out}")
 
 
+#: The Live Radar tab's integration presets (radar_gui.LiveRadarTab.CPI_PRESETS),
+#: which livecheck must cover -- it missed 800 ms when that preset was added.
+LIVE_CPI_PRESETS_MS = (50, 100, 200, 400, 800)
+
+
 def cmd_livecheck(args):
     """Bench check of the live long-frame path -- run first with the board.
 
@@ -2767,7 +2833,7 @@ def cmd_livecheck(args):
     print(f"\n  {'preset':>8} {'queue':>12} {'mode':>6} {'reset ms':>9} {'read MSPS':>10} "
           f"{'gap-risk':>9} {'frame ms':>9}  verdict")
     safe = []
-    for ms in (50, 100, 200, 400):
+    for ms in LIVE_CPI_PRESETS_MS:
         n = int(round(ms * 1e-3 * fs))
         kb = live_kernel_buffers(n, buf, fs)
         mode = "reset" if kb > 4 and set_kernel_buffers(sdr, kb) else "flush"
@@ -2812,7 +2878,7 @@ def _livecheck_uhd(sdr, fs, n_frames):
     print(f"\n  {'preset':>8} {'read ms':>8} {'read MSPS':>10} {'overflows':>10} "
           f"{'dropped':>9} {'gap frames':>11}  verdict")
     safe = []
-    for ms in (50, 100, 200, 400):
+    for ms in LIVE_CPI_PRESETS_MS:
         n = int(round(ms * 1e-3 * fs))
         reads, ovf, dropped, gap_frames = [], 0, 0, 0
         for _ in range(n_frames):
@@ -2860,6 +2926,9 @@ def build_parser():
             "coherent radar front end. Run order: sweep -> gains -> mapping -> coherence."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        # main() reads the typed flag names from argv so session.json cannot
+        # override them; an abbreviation (--samp) slipped past that silently.
+        allow_abbrev=False,
     )
     p.add_argument("--uri", default=BOARDS["LibreSDR (Ethernet, libiio)"],
                     help="radio: ip:<addr> = LibreSDR over libiio; uhd:<device args> = B210 "
@@ -2881,6 +2950,8 @@ def build_parser():
     p.add_argument("--outdir", default="./captures", help="base output directory")
 
     sub = p.add_subparsers(dest="mode", required=True)
+    _add_parser = sub.add_parser          # every mode refuses abbreviations too
+    sub.add_parser = lambda *a, **kw: _add_parser(*a, allow_abbrev=False, **kw)
 
     sub.add_parser("doctor", help="Preflight: environment, driver, board, disk, session")
 
@@ -2934,7 +3005,10 @@ def build_parser():
 
     cap = sub.add_parser("capture", help="Record radar I/Q to disk (streamed, duration-capped)")
     cap.add_argument("--lo", type=float, default=DEFAULT_LO_HZ)
-    cap.add_argument("--duration", type=float, default=30.0, help="capture length, seconds")
+    cap.add_argument("--duration", type=float, default=20.0,
+                     help="capture length, seconds (B210: up to ~26.8 s is received into "
+                          "RAM; longer streams to disk, which overflowed to the external "
+                          "drive on 2026-09-30)")
     cap.add_argument("--label", default=None,
                       help="short tag for the run directory, e.g. 'walk-3m' or 'aircraft'")
     cap.add_argument("--note", default=None,
@@ -2950,7 +3024,9 @@ def build_parser():
 
     an = sub.add_parser("analyze", help="Run the full processing chain over a capture (no radio)")
     an.add_argument("capture", help="capture run directory, e.g. captures/capture_walk-3m_...")
-    an.add_argument("--frames", type=int, default=20, help="how many frames to process")
+    an.add_argument("--frames", type=int, default=None,
+                    help="how many frames to process (default: all -- inside the gap-free "
+                         "prefix, and the unflagged frames of a live recording)")
     an.add_argument("--frame-samples", type=int, default=1_000_000,
                      help="samples per frame (100 ms at 10 MSPS -> 10 Hz Doppler resolution)")
     an.add_argument("--cancel", choices=["eca-b", "clean", "none"], default="eca-b",

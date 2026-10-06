@@ -80,6 +80,9 @@ def _detectability(capture, rel_db, echoes, frames, long_range, condition_ref=Fa
         mask_kwargs = dict(dsp.SHORT_RANGE_MASK_KWARGS)
         nb = dsp.eca_b_max_batches(FRAME, fs, dsp.SHORT_RANGE_MASK_KWARGS["zero_doppler_hz"])
     n_fr = len(ref_all) // FRAME
+    gf = meta.get("gapfree_samples_estimate")     # stay inside the gap-free prefix (as analyze does)
+    if gf is not None:
+        n_fr = min(n_fr, int(gf) // FRAME)
     snrs = [[] for _ in echoes]
     false_pk = []
     drift = None
