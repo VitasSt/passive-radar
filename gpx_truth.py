@@ -71,7 +71,7 @@ def parse_latlon(text):
 
 
 def _iso_to_unix(text):
-    text = text.strip().replace("Z", "+00:00")
+    text = text.strip().upper().replace("Z", "+00:00")
     t = datetime.datetime.fromisoformat(text)
     if t.tzinfo is None:                       # GPX times are UTC by the standard
         t = t.replace(tzinfo=datetime.timezone.utc)
@@ -180,12 +180,20 @@ def load_radar(path):
     if os.path.isfile(os.path.join(path, "frames.jsonl")):
         meta = json.load(open(os.path.join(path, "session_meta.json")))
         ap, pp = meta["applied"], meta["params"]
-        t, rows = [], []
+        t, rows, bad = [], [], 0
         for line in open(os.path.join(path, "frames.jsonl")):
-            fr = json.loads(line)
+            if not line.strip():
+                continue
+            try:
+                fr = json.loads(line)
+            except ValueError:
+                bad += 1                     # a line cut short by a crash / full disk
+                continue
             t.append(fr["t_unix"])
             rows.append([(int(c["delay"]), float(c["doppler_hz"]), float(c["snr_db"]))
                          for c in (fr.get("top") or [])])
+        if bad:
+            print(f"  {name}: skipped {bad} unreadable line(s) of frames.jsonl")
         return RadarFrames(name, t, rows, ap["sample_rate_hz"], ap["lo_hz"],
                            ap["sample_rate_hz"] / pp["frame_len"], pp["max_delay_samples"])
     if os.path.isfile(os.path.join(path, "capture_meta.json")):
@@ -202,15 +210,17 @@ def load_radar(path):
 
 # -- matching -------------------------------------------------------------------------
 
-def match(radar, truth, offset_s=0.0, delay_tol=1.5, doppler_tol_hz=None):
+def match(radar, truth, offset_s=0.0, delay_tol=1.5, doppler_tol_hz=None, sign=1):
     """Per frame: observable (bool), hit (bool), predicted bin and Doppler.
 
     Observable = the truth exists at that time, is outside the zero-Doppler
     notch, past delay bin 0 and inside the searched window. Hit = any of the
     frame's cells within delay_tol bins and doppler_tol_hz of the prediction.
+    sign=-1 mirrors the predicted Doppler (a test for a flipped I/Q convention).
     """
     tol_f = doppler_tol_hz if doppler_tol_hz is not None else max(15.0, 2 * radar.doppler_res_hz)
     ex, fd = truth.at(radar.t + offset_s)
+    fd = sign * fd
     pbin = ex / dsp.delay_bin_m(radar.fs)
     obs = (np.isfinite(pbin) & (np.abs(fd) > NOTCH_HZ) & (pbin >= 1.0)
            & (pbin <= radar.max_delay_bin - 1))
@@ -235,18 +245,19 @@ def _self_similar(truth, shift_s, delay_tol_bins, doppler_tol_hz, fs):
     return float(np.mean(same[ok]))
 
 
-def evaluate(radar, truth, offset_s=0.0, scan_s=0.0, scan_step_s=0.5):
-    obs, hit, pbin, fd = match(radar, truth, offset_s)
+def evaluate(radar, truth, offset_s=0.0, scan_s=0.0, scan_step_s=0.5, sign=1):
+    obs, hit, pbin, fd = match(radar, truth, offset_s, sign=sign)
     n, h = int(obs.sum()), int(hit.sum())
     rate = h / n if n else float("nan")
     tol_f = max(15.0, 2 * radar.doppler_res_hz)
-    null = []
+    null, null_shift = [], []
     for sh in np.arange(-NULL_SPAN_S, NULL_SPAN_S + 1e-9, NULL_STEP_S):
         if abs(sh) < NULL_MIN_S or _self_similar(truth, sh, 1.5, tol_f, radar.fs) > 0.2:
             continue
-        o2, h2, _p, _f = match(radar, truth, offset_s + sh)
+        o2, h2, _p, _f = match(radar, truth, offset_s + sh, sign=sign)
         if o2.sum() >= MIN_NULL_FRAMES:
             null.append(h2.sum() / o2.sum())
+            null_shift.append(float(sh))
     null = np.asarray(null)
     if len(null) >= 5 and n:
         mu, sd = float(null.mean()), float(max(null.std(), 0.01))
@@ -257,7 +268,7 @@ def evaluate(radar, truth, offset_s=0.0, scan_s=0.0, scan_step_s=0.5):
     scan = []
     if scan_s > 0:
         for off in np.arange(-scan_s, scan_s + 1e-9, scan_step_s):
-            o3, h3, _p, _f = match(radar, truth, offset_s + off)
+            o3, h3, _p, _f = match(radar, truth, offset_s + off, sign=sign)
             scan.append((float(offset_s + off), int(o3.sum()), int(h3.sum())))
     chains = dsp.link_chains(radar.rows, radar.t, fs=radar.fs, lo_hz=radar.lo_hz,
                              doppler_tol_hz=tol_f, doppler_res_hz=radar.doppler_res_hz)
@@ -270,6 +281,9 @@ def evaluate(radar, truth, offset_s=0.0, scan_s=0.0, scan_step_s=0.5):
             on_truth.append(c)
     return {"observable": n, "hits": h, "rate": rate, "null_mean": mu, "null_sd": sd,
             "null_max": float(null.max()) if len(null) else float("nan"),
+            # A clock or timezone error shows up as one control shift that
+            # beats the others (and, often, the true alignment).
+            "null_max_shift": null_shift[int(null.argmax())] if len(null) else None,
             "null_n": int(len(null)), "z": z, "beats_all": beats_all, "scan": scan,
             "chains": chains, "chains_on_truth": on_truth, "obs": obs, "hit": hit,
             "pbin": pbin, "fd": fd}
@@ -283,7 +297,8 @@ def verdict(res, min_hits=5):
                 "few time-shifted controls to judge chance (record longer around the drive)")
     detail = (f"{res['hits']}/{res['observable']} observable frames on the truth track "
               f"({res['rate']:.0%}; time-shifted controls {res['null_mean']:.0%} mean, "
-              f"{res['null_max']:.0%} max over {res['null_n']}; z = {res['z']:.1f})")
+              f"{res['null_max']:.0%} max (at {res['null_max_shift']:+.0f} s) over "
+              f"{res['null_n']}; z = {res['z']:.1f})")
     if res["hits"] >= min_hits and res["beats_all"] and res["z"] >= MATCH_Z:
         return "MATCH -- " + detail
     return "NO EVIDENCE -- " + detail
@@ -298,10 +313,11 @@ def plot(radar, truth, res, offset_s, path):
     t0 = radar.t[0]
     tr = radar.t - t0
     fig, (a1, a2) = plt.subplots(2, 1, figsize=(12, 7), sharex=True)
-    for i, cells in enumerate(radar.rows):
-        for d, f, _s in cells:
-            a1.plot(tr[i], d, ".", color="0.75", ms=3)
-            a2.plot(tr[i], f, ".", color="0.75", ms=3)
+    pts = [(tr[i], d, f) for i, cells in enumerate(radar.rows) for d, f, _s in cells]
+    if pts:
+        px, pd, pf = (np.asarray(v) for v in zip(*pts))
+        a1.scatter(px, pd, s=4, color="0.75")
+        a2.scatter(px, pf, s=4, color="0.75")
     tt = np.linspace(radar.t[0], radar.t[-1], 2000)
     ex, fd = truth.at(tt + offset_s)
     a1.plot(tt - t0, ex / dsp.delay_bin_m(radar.fs), "b-", lw=1.2, label="GPS truth")
@@ -364,29 +380,72 @@ def main(argv=None):
     lo = args.lo or (radars[0][1].lo_hz if radars else DEFAULT_LO_HZ)
     truth = Truth(t, lat, lon, rig, tower, lo)
     span = datetime.timedelta(seconds=float(t[-1] - t[0]))
-    print(f"GPX: {len(t)} points over {span}; tower {truth.baseline_m:.0f} m from the rig; "
-          f"LO {lo / 1e6:.3f} MHz")
+    print(f"GPX: {len(t)} points over {span}, {_span(t[0], t[-1])}; tower "
+          f"{truth.baseline_m:.0f} m from the rig; LO {lo / 1e6:.3f} MHz")
     if not radars:
         print_predictions(truth, 10e6)
         return 0
     for src_dir, r in radars:
-        res = evaluate(r, truth, args.time_offset, args.scan)
-        print(f"\n{r.name}: {len(r.t)} frames, "
-              f"{datetime.datetime.fromtimestamp(r.t[0]).strftime('%H:%M:%S')}-"
-              f"{datetime.datetime.fromtimestamp(r.t[-1]).strftime('%H:%M:%S')}")
-        print(f"  {verdict(res)}")
-        if res["scan"]:
-            best = max(res["scan"], key=lambda s: (s[2] / s[1] if s[1] else 0, s[2]))
-            print(f"  clock-offset scan: best {best[0]:+.1f} s ({best[2]}/{best[1]} hits); "
-                  f"at {args.time_offset:+.1f} s: {res['hits']}/{res['observable']}")
-        if res["chains_on_truth"]:
-            print(f"  chains on the truth track ({len(res['chains_on_truth'])} of {len(res['chains'])}):")
-            for c in res["chains_on_truth"][:5]:
-                print(f"    {c.describe(r.fs)}")
-        png = os.path.join(src_dir, "gpx_truth.png")
+        _report(r, truth, args, png=os.path.join(src_dir, "gpx_truth.png"))
+    # One 5 s burst holds ~25 frames: too few for the time-shifted controls to
+    # call anything (fork-E test, 2026-10-06: a real echo read 9-12/25 per
+    # burst, "NO EVIDENCE"; the same three bursts pooled separated cleanly).
+    caps = [r for d, r in radars if not os.path.isfile(os.path.join(d, "frames.jsonl"))]
+    if len(caps) > 1:
+        same = {(r.fs, r.lo_hz, r.doppler_res_hz, r.max_delay_bin) for r in caps}
+        if len(same) == 1:
+            t_all = np.concatenate([r.t for r in caps])
+            rows = [row for r in caps for row in r.rows]
+            o = np.argsort(t_all, kind="stable")
+            pooled = RadarFrames(f"ALL {len(caps)} BURSTS/CAPTURES POOLED", t_all[o],
+                                 [rows[i] for i in o], caps[0].fs, caps[0].lo_hz,
+                                 caps[0].doppler_res_hz, caps[0].max_delay_bin)
+            _report(pooled, truth, args, png=None)
+        else:
+            print(f"\n(the {len(caps)} bursts/captures differ in rate/LO/window: not pooled)")
+    return 0
+
+
+def _span(t0, t1):
+    """'2026-10-07 14:03:05-14:21:40 local (11:03:05-11:21:40 UTC)'."""
+    a, b = (datetime.datetime.fromtimestamp(x) for x in (t0, t1))
+    ua, ub = (datetime.datetime.fromtimestamp(x, datetime.timezone.utc) for x in (t0, t1))
+    return f"{a:%Y-%m-%d %H:%M:%S}-{b:%H:%M:%S} local ({ua:%H:%M:%S}-{ub:%H:%M:%S} UTC)"
+
+
+def _report(r, truth, args, png):
+    """Judge one radar data set against the truth and print the verdict."""
+    res = evaluate(r, truth, args.time_offset, args.scan)
+    print(f"\n{r.name}: {len(r.t)} frames, {_span(r.t[0], r.t[-1])}")
+    print(f"  {verdict(res)}")
+    lo_t, hi_t = r.t[0] + args.time_offset, r.t[-1] + args.time_offset
+    if hi_t < truth.t[0] or lo_t > truth.t[-1]:
+        d0 = truth.t[0] - lo_t
+        print(f"  the GPX and the radar do not overlap in time: the GPX starts {d0:+.0f} s "
+              f"({d0 / 3600:+.2f} h) from the radar's first frame. Close to a whole number of "
+              "hours = GPX times in local time but marked UTC (pass --time-offset).")
+    if res["scan"] and res["observable"]:
+        # Most hits first: ranking by hit RATE favoured offsets that merely
+        # had fewer observable frames (-2.5 s 10/19 over the true 0 s 12/25).
+        best = max(res["scan"], key=lambda s: (s[2], s[2] / s[1] if s[1] else 0))
+        print(f"  clock-offset scan: best {best[0]:+.1f} s ({best[2]}/{best[1]} hits); "
+              f"at {args.time_offset:+.1f} s: {res['hits']}/{res['observable']}")
+    if not verdict(res).startswith("MATCH"):
+        # The software sign convention is verified end to end; the HARDWARE's
+        # (I/Q order, channel roles) has never met ground truth before.
+        mirrored = evaluate(r, truth, args.time_offset, 0.0, sign=-1)
+        if verdict(mirrored).startswith("MATCH"):
+            print("  !! MIRRORED-DOPPLER MATCH: the car is there with the Doppler SIGN flipped --")
+            print("     check the I/Q / channel-role convention before anything else.")
+            print(f"     ({verdict(mirrored)})")
+    if res["chains_on_truth"]:
+        print(f"  chains on the truth track ({len(res['chains_on_truth'])} of {len(res['chains'])}):")
+        for c in res["chains_on_truth"][:5]:
+            print(f"    {c.describe(r.fs)}")
+    if png:
         plot(r, truth, res, args.time_offset, png)
         print(f"  saved {png}")
-    return 0
+    return res
 
 
 # -- self-test --------------------------------------------------------------------------------
