@@ -3702,6 +3702,8 @@ class App(tk.Tk):
             "channel_roles": cfg.roles.to_dict(),
             "uri": cfg.uri, "board": bu.board_backend(cfg.uri),
             "calibrated": datetime.datetime.now().isoformat(),
+            # replaces any hand-written note about earlier gains (save_session merges)
+            "gains_note": f"guided calibration {datetime.date.today().isoformat()}",
         }
         for key in ("operating_coherence", "best_coherence", "calibration_coherence",
                     "drift_deg_s", "residual_deg", "self_ambiguity_hot_bins"):
@@ -3786,7 +3788,14 @@ def main():
     # Until 2026-10-07 only SIGTERM was handled: Ctrl+C / SIGHUP exited at once.
     import signal
 
-    def graceful(*_):
+    def graceful(signum, _frame):
+        if signum == signal.SIGHUP:
+            # The Terminal is gone: a print anywhere in the shutdown path would
+            # now fail with an I/O error. Nothing is lost -- no one can see it.
+            try:
+                sys.stdout = sys.stderr = open(os.devnull, "w")
+            except OSError:
+                pass
         try:
             app.after(0, app.on_close)
         except tk.TclError:        # the window is already gone

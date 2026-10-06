@@ -348,6 +348,28 @@ def unit_checks():
           and "UNVERIFIED" in text and sdr.rx_lo == 1828000000 and al["delay"] == [0, 0],
           f"{al['verdict']}, {len(al['tried'])} tried, LO {sdr.rx_lo}")
     bu.close_sdr(sdr)
+
+    # A clean +1 lag is a LATE reflection on an aligned open (only chan0-early
+    # slips were ever measured): never "corrected" by advancing the surveillance,
+    # which would put the direct path at lag -1. Scripted per-band answers of
+    # channel_lag: (peak_lag, frac_lag, rho_peak, rho_lag0).
+    def aligned_with(answers):
+        it, real = iter(answers), uhd_radio.channel_lag
+        uhd_radio.channel_lag = lambda a, b, fs, max_lag=2: next(it)
+        try:
+            s_ = open_radio()
+            cfg_, _ = quiet(bu.configure_rx, s_, 10e6, 10e6, 1828e6, 40, 40)
+        finally:
+            uhd_radio.channel_lag = real
+        bu.close_sdr(s_)
+        return cfg_["channel_alignment"]
+    al = aligned_with([(1, 0.97, 0.55, 0.30), (1, 1.05, 0.5, 0.25)] + [(0, 0.0, 0.1, 0.1)] * 3)
+    check("a clean +1 lag on two bands -> UNVERIFIED, no correction (was 'corrected' [1, 0])",
+          al["verdict"] == "unverified" and al["delay"] == [0, 0], f"{al['verdict']} {al['delay']}")
+    al = aligned_with([(1, 0.95, 0.5, 0.2), (-1, 2.5, 0.6, 0.1), (-1, 3.0, 0.6, 0.1),
+                       (0, 0.0, 0.1, 0.1), (0, 0.0, 0.1, 0.1)])
+    check("one +1 band cannot override two bands of earliest-arrival evidence (-1)",
+          al["verdict"] == "corrected" and al["delay"] == [0, 1], f"{al['verdict']} {al['delay']}")
     # Shielded geometry: slipped open, surveillance mostly a reflection.
     S.slip = 1
     sdr = open_radio()
@@ -417,7 +439,7 @@ def cli_checks():
     code, text = run_cli(base + ["livecheck", "--frames", "2"])
     check("livecheck reports UHD overflows per preset, all OK",
           code == 0 and "overflows" in text
-          and sum(ln.rstrip().endswith(" OK") for ln in text.splitlines()) == 4
+          and sum(ln.rstrip().endswith(" OK") for ln in text.splitlines()) == 5
           and "Gap-free integration presets" in text, text[-400:] if code else "")
     code, text = run_cli(base + ["capture", "--duration", "0.6", "--label", "uhd", "--force"])
     caps = [d for d in os.listdir(out) if d.startswith("capture_uhd")]

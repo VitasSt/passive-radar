@@ -90,6 +90,6 @@ for cap in sys.argv[2:]:
         mm = np.median(ms[name], axis=0)
         e = [np.median(x) for x in ech[name]]
         print(f"  {name:5s} own skirt dB  " + " ".join(f"{b}:{s[b]:4.1f}" for b in bins))
-        print(f"        lost to skirt " + " ".join(f"{b}:{mm[b]:4.1f}" for b in bins))
-        print(f"        echo SNR @ bins 1/2/3/6/10/20: " + " ".join(f"{x:5.1f}" for x in e)
+        print("        lost to skirt " + " ".join(f"{b}:{mm[b]:4.1f}" for b in bins))
+        print("        echo SNR @ bins 1/2/3/6/10/20: " + " ".join(f"{x:5.1f}" for x in e)
               + f"  false pk {np.median(fp[name]):5.1f}  margin {np.mean(e) - np.median(fp[name]):+5.1f}")

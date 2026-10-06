@@ -20,6 +20,8 @@ Drives the UI from the Tk main thread via after(), like test_calibration.py.
 
 import json
 import os
+import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -29,7 +31,6 @@ project_tmp.use("test_live")          # temp files on the project drive, never t
 
 import numpy as np
 
-import bring_up as bu
 import pcr_dsp as dsp
 import sim_board
 
@@ -45,6 +46,29 @@ RADIO = SIM.install()
 RADIO.surv_noise = 0.3
 
 import radar_gui as gui   # noqa: E402 -- must follow install(); it reads bu at import
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# The real radar_gui.main() on sim_board, writing into argv[1]: signalled from
+# outside by section 7 (Ctrl+C in the Terminal = SIGINT, closing it = SIGHUP).
+SIG_CHILD = r"""
+import os, sys
+outdir, here = sys.argv[1], sys.argv[2]
+sys.path.insert(0, here)
+os.chdir(here)
+import sim_board
+sim_board.install()
+import radar_gui as gui
+_init = gui.App.__init__
+def init(self):
+    _init(self)
+    self.cfg.outdir = outdir          # never captures/
+    self.cfg.lo = 1828.0e6
+    self.withdraw()
+gui.App.__init__ = init
+sys.argv = ["radar_gui.py", "--no-supervise", "--live", "--label", "sig", "--cpi-ms", "50"]
+gui.main()
+"""
 
 TARGET_RANGE_M = 750.0
 TARGET_RDOT = -9.0        # closing at 32 km/h of bistatic range rate -> +55 Hz
@@ -327,7 +351,6 @@ def main():
             for f in efr]
     ch = dsp.link_chains(rows, [f["t_rel"] for f in efr], fs=10e6, lo_hz=app.cfg.lo,
                          doppler_tol_hz=15.0, doppler_res_hz=1.25)
-    on_car = [c for c in ch if abs(np.median([x[1] for x in c.cells]) - fd_true) < 3]
     targ, aside = dsp.split_lte_chains(ch)
     check("the multi-target chain linker follows the car at 800 ms frames, once",
           sum(1 for c in targ if abs(np.median([x[1] for x in c.cells]) - fd_true) < 3) == 1,
@@ -412,6 +435,78 @@ def main():
           ok and len(cfr) >= 2 and cmeta["params"].get("condition_ref") is True
           and any("reference conditioning" in e["text"] for e in cev),
           next((e["text"] for e in cev if "reference conditioning" in e["text"]), "no event"))
+
+    # --- 6. robustness: a bad frame, locked settings, gap flags on disk ---------
+    print("\nRobustness")
+    tab.label_var.set("robust")
+    tab.record_var.set(True)          # the disk-guard section above switched recording off
+    real_pf = dsp.process_frame
+    calls = {"n": 0}
+
+    def flaky_process_frame(*a, **kw):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise FloatingPointError("injected processing failure")
+        return real_pf(*a, **kw)
+    seen = {}
+    dsp.process_frame = flaky_process_frame          # radar_gui calls it through dsp
+    try:
+        ok = run_live(app, tab, [(0.0, tab.on_start),
+                                 (2.5, lambda: seen.update(
+                                     locked=sorted({str(w.state()) for w in tab._start_only}))),
+                                 (5.0, tab.on_stop)], timeout=40)
+    finally:
+        dsp.process_frame = real_pf
+    seen["unlocked"] = sorted({str(w.state()) for w in tab._start_only})
+    rdir = os.path.join(outdir, [d for d in os.listdir(outdir) if d.endswith("_robust")][0])
+    rev = [e["text"] for e in read_jsonl(os.path.join(rdir, "events.jsonl"))]
+    rfr = read_jsonl(os.path.join(rdir, "frames.jsonl"))
+    check("a frame whose processing raises is skipped and logged; the session goes on",
+          ok and any(t.startswith("processing error, frame skipped: FloatingPointError") for t in rev)
+          and len(rfr) >= 5 and calls["n"] >= 6,
+          f"{len(rfr)} frames logged; {[t[:50] for t in rev if 'error' in t]}")
+    check("settings read at Start are locked while streaming and unlocked after",
+          seen.get("locked") and all("disabled" in x for x in seen["locked"])
+          and not any("disabled" in x for x in seen["unlocked"]), str(seen))
+    rmeta = json.load(open(os.path.join(rdir, "capture_meta.json")))
+    check("the recording's sidecar carries each frame's gap flag, and replay reads it",
+          rmeta["frames"] and all("gap_risk" in fr for fr in rmeta["frames"])
+          and gui.live_session.CaptureReplay(rdir).gap_risk
+          == [fr["gap_risk"] for fr in rmeta["frames"]])
+
+    # --- 7. Ctrl+C / closing the Terminal close the live session cleanly --------
+    print("\nQuitting by signal (the real main(), in a subprocess)")
+    child = os.path.join(outdir, "sig_child.py")
+    with open(child, "w") as f:
+        f.write(SIG_CHILD)
+    for sig in (signal.SIGINT, signal.SIGHUP):
+        sdir_ = os.path.join(outdir, f"sig_{sig.name}")
+        os.makedirs(sdir_)
+        with open(os.path.join(sdir_, "child.log"), "w") as child_log:
+            proc = subprocess.Popen([sys.executable, child, sdir_, HERE], stdout=child_log,
+                                    stderr=subprocess.STDOUT)
+            started = False
+            for _ in range(300):                        # up to 30 s for frames to flow
+                live = [d for d in os.listdir(sdir_) if d.startswith("live_")]
+                fj = os.path.join(sdir_, live[0], "frames.jsonl") if live else None
+                if fj and os.path.exists(fj) and len(read_jsonl(fj)) >= 3:
+                    started = True
+                    break
+                time.sleep(0.1)
+            proc.send_signal(sig)
+            try:
+                rc = proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                rc = "hung"
+        live = [d for d in os.listdir(sdir_) if d.startswith("live_")]
+        closed = False
+        if live:
+            smeta = json.load(open(os.path.join(sdir_, live[0], "session_meta.json")))
+            sev = [e["text"] for e in read_jsonl(os.path.join(sdir_, live[0], "events.jsonl"))]
+            closed = "duration_s" in smeta and "session stop" in sev
+        check(f"{sig.name} mid-session exits cleanly with the session closed",
+              started and rc == 0 and closed, f"started {started}, exit {rc}, closed {closed}")
 
     app.destroy()
     SIM.uninstall()
