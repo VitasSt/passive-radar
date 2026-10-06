@@ -155,22 +155,22 @@ def try_import_hardware(backend="iio"):
 
 
 def require_hardware(backend="iio"):
-    """Import the backend's driver, or exit with the full 'why did this fail' diagnostic."""
+    """Import the backend's driver, or raise BringUpError with the full 'why did
+    this fail' diagnostic. (Raises rather than sys.exit(): the GUI calls this
+    from worker threads, where SystemExit silently ended the thread and left
+    the hardware lock held. main() prints it and exits 1, as before.)"""
     ok, e = try_import_hardware(backend)
     if ok:
         return uhd if backend == "uhd" else adi
     if backend == "uhd":
-        sys.stderr.write(
-            "\n"
+        raise BringUpError(
             "Could not import UHD (the Ettus driver for the B210 Kintex-7).\n"
             f"  Underlying error: {type(e).__name__}: {e}\n\n"
             "UHD 4.10 with its Python bindings lives in the conda env `gr`:\n"
             "    /opt/homebrew/Caskroom/miniforge/base/envs/gr/bin/python3 bring_up.py ...\n"
-            "(./field_day.command picks that interpreter automatically.)\n"
+            "(./field_day.command picks that interpreter automatically.)"
         )
-        sys.exit(1)
-    sys.stderr.write(
-        "\n"
+    raise BringUpError(
         "Could not import pyadi-iio / libiio.\n"
         f"  Underlying error: {type(e).__name__}: {e}\n\n"
         "This mode needs the radio. (Modes that only read files -- analyze,\n"
@@ -187,9 +187,8 @@ def require_hardware(backend="iio"):
         "     /opt/homebrew/Caskroom/miniforge/base/envs/gr/bin/python3 bring_up.py ...\n"
         "  3. The dylib's install_name/id is broken (rare, only if you hand-\n"
         "     built it unusually). Check: otool -L /opt/homebrew/lib/libiio.dylib\n"
-        "     and compare against: install_name_tool -id <path> <path>\n"
+        "     and compare against: install_name_tool -id <path> <path>"
     )
-    sys.exit(1)
 
 
 import argparse
@@ -306,8 +305,14 @@ def save_session(outdir, updates):
     session.update(updates)
     session["updated"] = datetime.datetime.now().isoformat()
     os.makedirs(outdir, exist_ok=True)
-    with open(path, "w") as f:
+    # Atomically: power ended two of the last three field days, and a
+    # half-written file reads as {} -- board, gains, LO and roles all lost.
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
         json.dump(session, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
     if changed:
         print(f"\nSaved to {path}:")
         for k, v in changed.items():
@@ -674,8 +679,8 @@ def configure_rx(sdr, sample_rate_hz, rf_bandwidth_hz, lo_hz, gain0_db, gain1_db
         elif alignment["verdict"] == "corrected":
             print(f"  channel alignment ONE-SAMPLE SLIP this open -- corrected ({where})")
         else:
-            print(f"  channel alignment UNVERIFIED: too little common signal to measure the "
-                  f"B210's per-open one-sample slip ({where}).")
+            print(f"  channel alignment UNVERIFIED: the B210's per-open one-sample slip could not "
+                  f"be measured reliably -- too little common signal, or the bands disagree ({where}).")
             print("                    Point both antennas at the tower for a moment and re-run, "
                   "or trust nothing at lag -1.")
     return {

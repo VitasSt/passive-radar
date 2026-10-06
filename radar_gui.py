@@ -46,6 +46,7 @@ import json
 import time
 import queue
 import threading
+import traceback
 import datetime
 import shutil
 import collections
@@ -1433,22 +1434,39 @@ class CalibrationWorker(threading.Thread):
                 self.log("    PASS -- the two RX chains share one LO and one sample clock.")
                 return
 
-            self.step("phase", "failed", f"{drift:+.3f} deg/s, {resid:.1f} deg")
+            # Coherence >= 0.9 in this geometry already proves one shared LO and
+            # aligned sampling: two receivers without that read ~0 over 1 s. The
+            # 1 s fit is then biased by the tower's load swings, not the board --
+            # 6 of 7 one-second windows of coherent (0.92-0.98) B210 captures from
+            # 2026-09-30 failed it. Same thresholds; an honest explanation.
+            hw_ok = coh.value >= 0.9
+            self.step("phase", "warn" if hw_ok else "failed", f"{drift:+.3f} deg/s, {resid:.1f} deg")
             detail = []
             if abs(drift) >= 1.0:
-                detail.append(f"   *  Linear drift {drift:+.3f} deg/s exceeds 1.0.\n"
-                              "      This should be impossible on a single AD9361 sharing one\n"
+                detail.append(f"   *  Linear drift {drift:+.3f} deg/s exceeds 1.0." + (
+                              "" if hw_ok else
+                              "\n      This should be impossible on a single AD9361 sharing one\n"
                               "      LO. Suspect a driver problem or an accidental second\n"
-                              "      context -- not an antenna problem.")
+                              "      context -- not an antenna problem."))
             if resid >= 5.0:
-                detail.append(f"   *  Phase wander {resid:.2f} deg exceeds 5.0.\n"
-                              "      Usually low SNR on one channel. Check that antenna is\n"
-                              "      connected and aimed at the tower.")
-            choice = self.ask(
-                "Hardware coherence FAILED.\n\n" + "\n".join(detail) +
-                "\n\nThis is a receiver-level problem. Continuing will produce numbers,\n"
-                "but they won't mean anything.",
-                buttons=("RETRY", "CONTINUE ANYWAY", "ABORT"), title="Hardware check failed:")
+                detail.append(f"   *  Phase wander {resid:.2f} deg exceeds 5.0." + (
+                              "" if hw_ok else
+                              "\n      Usually low SNR on one channel. Check that antenna is\n"
+                              "      connected and aimed at the tower."))
+            if hw_ok:
+                head = "Phase check did not pass -- but the receiver IS coherent.\n\n"
+                tail = (f"\n\nInter-channel coherence is {coh.value:.2f}. Two receivers without a\n"
+                        "shared LO and clock read ~0 here, so the hardware is fine. Over 1 s\n"
+                        "the tower's load swings bias this fit: most 1 s windows of coherent\n"
+                        "B210 captures from 2026-09-30 failed it too.\n\n"
+                        "CONTINUE ANYWAY is the normal choice; RETRY measures again.")
+            else:
+                head = "Hardware coherence FAILED.\n\n"
+                tail = ("\n\nThis is a receiver-level problem. Continuing will produce numbers,\n"
+                        "but they won't mean anything.")
+            choice = self.ask(head + "\n".join(detail) + tail,
+                              buttons=("RETRY", "CONTINUE ANYWAY", "ABORT"),
+                              title="Phase check:" if hw_ok else "Hardware check failed:")
             if choice == "RETRY":
                 continue
             return
@@ -1708,6 +1726,9 @@ class CalibrationTab(ttk.Frame):
         self.start_btn.configure(state="disabled")
         self.abort_btn.configure(state="normal")
         self.stop_event = threading.Event()
+        # A fresh queue per run: a "finished" left over from the previous run
+        # must not end this one.
+        self.ui_q = queue.Queue()
         self.worker = CalibrationWorker(self.app.cfg, self.ui_q, self.stop_event)
         self.worker.start()
         self.after(80, self.poll)
@@ -1839,12 +1860,18 @@ class _Prefetcher:
 
 
 def _slim(frame):
-    """A FrameResult without the full-length cancelled signal (8 MB at 500 k
-    samples), so the scrub history can hold hundreds of frames."""
-    if frame.cancellation is None:
-        return frame
-    return dataclasses.replace(frame, cancellation=dataclasses.replace(
-        frame.cancellation, residual=None))
+    """A FrameResult for the scrub history, which only DRAWS it: no full-length
+    cancelled signal (8 MB at 500 k samples), no full-length periodic reference
+    (the opt-in conditioning: 16 MB at 2 M), and a float32 CAF. Until
+    2026-10-07 only the residual was dropped, so a long-range window (2 MB a
+    frame) or conditioning (16 MB) could grow the history to many GB."""
+    kw = {"caf": dataclasses.replace(frame.caf,
+                                     magnitude=frame.caf.magnitude.astype(np.float32))}
+    if frame.cancellation is not None:
+        kw["cancellation"] = dataclasses.replace(frame.cancellation, residual=None)
+    if frame.conditioning is not None:
+        kw["conditioning"] = dataclasses.replace(frame.conditioning, periodic=None)
+    return dataclasses.replace(frame, **kw)
 
 
 class LiveControl:
@@ -1910,6 +1937,10 @@ class LiveStreamWorker(threading.Thread):
     # 3 tries over ~26 s gave up while the board was still booting).
     MAX_RECONNECTS = 6
 
+    # A frame whose processing raises is skipped (and logged); this many in a
+    # row end the session with an error dialog instead of a silent "Stopped.".
+    MAX_PROC_FAILS = 3
+
     # The max-hold is otherwise written only when the session closes.
     MAXHOLD_SAVE_S = 60.0
 
@@ -1965,9 +1996,10 @@ class LiveStreamWorker(threading.Thread):
         self.session.mark(f"channel alignment: {al['verdict']} (slip {al['slip_samples']}, "
                           f"{m['lo_hz'] / 1e6:.1f} MHz, |rho| {m['rho_peak']:.2f})", kind="system")
         if al["verdict"] == "unverified":
-            self._status("warning", "WARNING: B210 channel alignment UNVERIFIED -- too little common "
-                                  "signal to check the one-sample slip. Aim both antennas at the "
-                                  "tower and Stop/Start before taking data.")
+            self._status("warning", "WARNING: B210 channel alignment UNVERIFIED -- the one-sample "
+                                  "slip could not be measured reliably (too little common signal, or "
+                                  "a reflection dominating the surveillance channel). Aim both "
+                                  "antennas at the tower and Stop/Start before taking data.")
 
     # -- frame sources ------------------------------------------------------
     def _setup_queue(self, sdr, fs):
@@ -2107,6 +2139,12 @@ class LiveStreamWorker(threading.Thread):
             self.session.mark(f"burst refused: {e}", kind="burst")
             self._status("burst_done", f"Burst NOT taken: {e}")
             return
+        except Exception as e:  # noqa: BLE001 -- a link fault: say so, then let reconnect run
+            # Without this the Burst button stayed disabled for the rest of the
+            # session (only burst_done re-enables it).
+            self.session.mark(f"burst failed: {type(e).__name__}: {e}", kind="burst", path=outdir)
+            self._status("burst_done", f"Burst FAILED: {type(e).__name__}: {e} -- reconnecting")
+            raise
         t_end = time.time()
         # Marks made DURING the burst go into its sidecar with capture-relative
         # times -- the event window `static --event-start/--event-end` needs.
@@ -2154,18 +2192,13 @@ class LiveStreamWorker(threading.Thread):
             base = (os.path.join(cfg.outdir, "replays") if self.replay is not None
                     else cfg.outdir)
             self.session = live_session.LiveSession(
-                base, applied, p, roles, label=p.get("label") or None,
+                base, applied, p, roles,
+                # A replay is named after the recording it plays, not after
+                # whatever the label field holds now (it was, until 2026-10-07).
+                label=(_safe_label(os.path.basename(os.path.normpath(self.replay.dir)))
+                       if self.replay is not None else p.get("label") or None),
                 source="replay" if self.replay is not None else "radio")
-        except SystemExit:
-            # require_hardware() exits the process on a missing driver; in a
-            # worker thread that would just end the thread and leave the tab
-            # sitting on "Starting..." forever.
-            driver = ("UHD" if bu.board_backend(cfg.uri) == "uhd" else "pyadi-iio / libiio")
-            self._status("error", f"{driver} cannot be imported by {sys.executable}.\n\n"
-                                  "Launch the GUI with ./field_day.command, which uses the conda "
-                                  "interpreter that has the drivers. (Replay works in any Python.)")
-            return
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001 -- incl. a missing driver (bu.BringUpError)
             self._status("error", str(e))
             return
         fs = applied["sample_rate_hz"]
@@ -2187,6 +2220,7 @@ class LiveStreamWorker(threading.Thread):
         trail = collections.deque(maxlen=40)
         frame_count, index = 0, 0
         fails = 0
+        proc_fails = 0
         gaps = 0
         t_last = t_maxhold = time.time()
         t0 = self.session.t0
@@ -2214,131 +2248,146 @@ class LiveStreamWorker(threading.Thread):
                         frames = self._not_connected()
                     continue
                 fails = 0
-                # Rounded as the recording stores it, so a replay feeds the
-                # trackers bit-identical times and reproduces the live track.
-                t_rel = round(t_frame if self.replay is not None else t_frame - t0, 4)
-                t_proc = time.time()
+                try:
+                    # Rounded as the recording stores it, so a replay feeds the
+                    # trackers bit-identical times and reproduces the live track.
+                    t_rel = round(t_frame if self.replay is not None else t_frame - t0, 4)
+                    t_proc = time.time()
 
-                iq_file = None
-                if ctl.record_iq and self.replay is None and index % max(1, ctl.record_every) == 0:
-                    if index % 20 == 0 and self._free_bytes() < self.MIN_FREE_BYTES:
-                        ctl.record_iq = False
-                        self.session.mark("raw I/Q recording OFF: under "
-                                          f"{self.MIN_FREE_BYTES / 1e9:.0f} GB free", kind="system")
-                        self._status("disk_low", self._free_bytes())
+                    iq_file = None
+                    if ctl.record_iq and self.replay is None and index % max(1, ctl.record_every) == 0:
+                        if index % 20 == 0 and self._free_bytes() < self.MIN_FREE_BYTES:
+                            ctl.record_iq = False
+                            self.session.mark("raw I/Q recording OFF: under "
+                                              f"{self.MIN_FREE_BYTES / 1e9:.0f} GB free", kind="system")
+                            self._status("disk_low", self._free_bytes())
+                        else:
+                            iq_file = self.session.write_iq(index, t_frame, ch0, ch1,
+                                                       gap_risk=info.get("gap_risk", False))
+
+                    w = self.WATERFALL_SAMPLES
+                    f0, p0_db = welch_psd_db(ch0[:w], fs, nperseg=p["wf_nperseg"])
+                    _f1, p1_db = welch_psd_db(ch1[:w], fs, nperseg=p["wf_nperseg"])
+                    self._put_latest(self.q["waterfall"], (f0, p0_db, p1_db))
+
+                    # ref/surv come from the shared ChannelRoles: chan0 is the
+                    # SURVEILLANCE antenna on this rig (see CLAUDE.md), and the old
+                    # compute_caf(ch0, ch1) put every real echo at negative delay.
+                    ref, surv = roles.split(ch0, ch1)
+
+                    # The illuminator's self-ambiguity changes only with the
+                    # illuminator, so it is computed once per session.
+                    if self.self_amb is None:
+                        ref_sa = ref
+                        if p.get("condition_ref"):
+                            # The mask must describe the reference the CAF uses.
+                            pr = dsp.periodic_reference_part(ref, fs)
+                            if pr.applied:
+                                ref_sa = ref - pr.periodic
+                                cond_drift = pr.drift_samples
+                        self.self_amb = dsp.self_ambiguity(
+                            ref_sa, fs, max_delay_samples=p["max_delay_samples"],
+                            max_doppler_hz=p["max_doppler_hz"])
+
+                    frame = dsp.process_frame(
+                        ref, surv, fs, lo_hz,
+                        cancel=p["cancel"], n_taps=p["taps"], n_batches=p["batches"],
+                        floor=ctl.floor,
+                        max_delay_samples=p["max_delay_samples"],
+                        max_doppler_hz=p["max_doppler_hz"],
+                        self_amb=self.self_amb,
+                        mask_kwargs=(dict(dsp.SHORT_RANGE_MASK_KWARGS)
+                                     if p.get("short_range") else None),
+                        condition_reference=bool(p.get("condition_ref")),
+                        conditioning_drift=cond_drift,
+                    )
+                    if frame.conditioning is not None:
+                        if frame.conditioning.applied:
+                            cond_drift = frame.conditioning.drift_samples   # the board's clock offset
+                        if frame.conditioning.applied != cond_state:
+                            cond_state = frame.conditioning.applied
+                            self.session.mark(frame.conditioning.describe(), kind="system")
+                    self._put_latest(self.q["coh"], frame.coherence)
+
+                    tbd.snr_threshold_db = ctl.snr_threshold_db
+                    tbd.scale_to(frame.caf)
+                    verdict = tbd.update(frame.detection, t=t_rel)
+
+                    if kf is None or ctl.reset_track:
+                        kf = dsp.RangeDopplerKalman(
+                            lo_hz, fs, doppler_res_hz=frame.caf.doppler_resolution_hz,
+                            snr_threshold_db=ctl.snr_threshold_db,
+                            sigma_accel_m_s2=p["kf_sigma_accel"],
+                            confirm_hits=p["kf_confirm_hits"])
+                        ctl.reset_track = False
+                        trail.clear()
+                    kf.snr_threshold_db = ctl.snr_threshold_db
+                    kst = kf.update(t_rel, frame.detection)
+                    if kst.status != "none":
+                        trail.append((kst.range_m, kst.doppler_hz))
                     else:
-                        iq_file = self.session.write_iq(index, t_frame, ch0, ch1)
+                        trail.clear()
+                    maxhold.push(frame.caf)
+                    if time.time() - t_maxhold > self.MAXHOLD_SAVE_S:
+                        # A process that dies (2026-10-02: UHD aborted on a USB drop)
+                        # never reaches close(): keep a recent max-hold on disk.
+                        self.session.save_maxhold(maxhold)
+                        t_maxhold = time.time()
 
-                w = self.WATERFALL_SAMPLES
-                f0, p0_db = welch_psd_db(ch0[:w], fs, nperseg=p["wf_nperseg"])
-                _f1, p1_db = welch_psd_db(ch1[:w], fs, nperseg=p["wf_nperseg"])
-                self._put_latest(self.q["waterfall"], (f0, p0_db, p1_db))
+                    det = frame.detection
+                    rec = {
+                        "i": index, "t_rel": round(t_rel, 4), "t_unix": t0 + t_rel,
+                        "coherence": frame.coherence.value,
+                        "coherence_lag": frame.coherence.lag,
+                        "cancellation_db": (frame.cancellation.cancellation_db
+                                            if frame.cancellation else None),
+                        "eligible_fraction": frame.mask.eligible_fraction,
+                        "det": ({"delay": det.delay_samples, "range_m": det.range_m,
+                                 "doppler_hz": det.doppler_hz, "snr_db": det.snr_db}
+                                if det else None),
+                        "top": live_session.top_peaks(frame, floor=ctl.floor),
+                        "snr_threshold_db": ctl.snr_threshold_db,
+                        "floor": ctl.floor,
+                        "tbd": {"confirmed": verdict.confirmed, "reason": verdict.reason},
+                        "kf": kst.to_dict(),
+                        "iq_file": iq_file,
+                        "gap_risk": info.get("gap_risk", False),
+                        "read_msps": info.get("read_msps"),
+                        "overflows": info.get("overflows"),
+                        "proc_ms": round((time.time() - t_proc) * 1e3, 1),
+                    }
+                    self.session.log_frame(rec)
+                    self.q["track"].put(rec)
+                    self.q["hist"].put(LiveFrame(
+                        index, t_rel, _slim(frame), verdict, kst, list(trail), lo_hz, ctl.floor,
+                        info.get("gap_risk", False)))
+                    gaps += info.get("gap_risk", False)
 
-                # ref/surv come from the shared ChannelRoles: chan0 is the
-                # SURVEILLANCE antenna on this rig (see CLAUDE.md), and the old
-                # compute_caf(ch0, ch1) put every real echo at negative delay.
-                ref, surv = roles.split(ch0, ch1)
-
-                # The illuminator's self-ambiguity changes only with the
-                # illuminator, so it is computed once per session.
-                if self.self_amb is None:
-                    ref_sa = ref
-                    if p.get("condition_ref"):
-                        # The mask must describe the reference the CAF uses.
-                        pr = dsp.periodic_reference_part(ref, fs)
-                        if pr.applied:
-                            ref_sa = ref - pr.periodic
-                            cond_drift = pr.drift_samples
-                    self.self_amb = dsp.self_ambiguity(
-                        ref_sa, fs, max_delay_samples=p["max_delay_samples"],
-                        max_doppler_hz=p["max_doppler_hz"])
-
-                frame = dsp.process_frame(
-                    ref, surv, fs, lo_hz,
-                    cancel=p["cancel"], n_taps=p["taps"], n_batches=p["batches"],
-                    floor=ctl.floor,
-                    max_delay_samples=p["max_delay_samples"],
-                    max_doppler_hz=p["max_doppler_hz"],
-                    self_amb=self.self_amb,
-                    mask_kwargs=(dict(dsp.SHORT_RANGE_MASK_KWARGS)
-                                 if p.get("short_range") else None),
-                    condition_reference=bool(p.get("condition_ref")),
-                    conditioning_drift=cond_drift,
-                )
-                if frame.conditioning is not None:
-                    if frame.conditioning.applied:
-                        cond_drift = frame.conditioning.drift_samples   # the board's clock offset
-                    if frame.conditioning.applied != cond_state:
-                        cond_state = frame.conditioning.applied
-                        self.session.mark(frame.conditioning.describe(), kind="system")
-                self._put_latest(self.q["coh"], frame.coherence)
-
-                tbd.snr_threshold_db = ctl.snr_threshold_db
-                tbd.scale_to(frame.caf)
-                verdict = tbd.update(frame.detection, t=t_rel)
-
-                if kf is None or ctl.reset_track:
-                    kf = dsp.RangeDopplerKalman(
-                        lo_hz, fs, doppler_res_hz=frame.caf.doppler_resolution_hz,
-                        snr_threshold_db=ctl.snr_threshold_db,
-                        sigma_accel_m_s2=p["kf_sigma_accel"],
-                        confirm_hits=p["kf_confirm_hits"])
-                    ctl.reset_track = False
-                    trail.clear()
-                kf.snr_threshold_db = ctl.snr_threshold_db
-                kst = kf.update(t_rel, frame.detection)
-                if kst.status != "none":
-                    trail.append((kst.range_m, kst.doppler_hz))
-                else:
-                    trail.clear()
-                maxhold.push(frame.caf)
-                if time.time() - t_maxhold > self.MAXHOLD_SAVE_S:
-                    # A process that dies (2026-10-02: UHD aborted on a USB drop)
-                    # never reaches close(): keep a recent max-hold on disk.
-                    self.session.save_maxhold(maxhold)
-                    t_maxhold = time.time()
-
-                det = frame.detection
-                rec = {
-                    "i": index, "t_rel": round(t_rel, 4), "t_unix": t0 + t_rel,
-                    "coherence": frame.coherence.value,
-                    "coherence_lag": frame.coherence.lag,
-                    "cancellation_db": (frame.cancellation.cancellation_db
-                                        if frame.cancellation else None),
-                    "eligible_fraction": frame.mask.eligible_fraction,
-                    "det": ({"delay": det.delay_samples, "range_m": det.range_m,
-                             "doppler_hz": det.doppler_hz, "snr_db": det.snr_db}
-                            if det else None),
-                    "top": live_session.top_peaks(frame, floor=ctl.floor),
-                    "snr_threshold_db": ctl.snr_threshold_db,
-                    "floor": ctl.floor,
-                    "tbd": {"confirmed": verdict.confirmed, "reason": verdict.reason},
-                    "kf": kst.to_dict(),
-                    "iq_file": iq_file,
-                    "gap_risk": info.get("gap_risk", False),
-                    "read_msps": info.get("read_msps"),
-                    "overflows": info.get("overflows"),
-                    "proc_ms": round((time.time() - t_proc) * 1e3, 1),
-                }
-                self.session.log_frame(rec)
-                self.q["track"].put(rec)
-                self.q["hist"].put(LiveFrame(
-                    index, t_rel, _slim(frame), verdict, kst, list(trail), lo_hz, ctl.floor,
-                    info.get("gap_risk", False)))
-                gaps += info.get("gap_risk", False)
-
-                index += 1
-                frame_count += 1
-                now = time.time()
-                if now - t_last > 1.0:
-                    self._status("rate", {
-                        "fps": frame_count / (now - t_last),
-                        "frames": index,
-                        "recorded_bytes": self.session.bytes_written,
-                        "recorded_frames": len(self.session.frames),
-                        "gap_frames": gaps})
-                    frame_count = 0
-                    t_last = now
+                    index += 1
+                    frame_count += 1
+                    now = time.time()
+                    if now - t_last > 1.0:
+                        self._status("rate", {
+                            "fps": frame_count / (now - t_last),
+                            "frames": index,
+                            "recorded_bytes": self.session.bytes_written,
+                            "recorded_frames": len(self.session.frames),
+                            "gap_frames": gaps})
+                        frame_count = 0
+                        t_last = now
+                    proc_fails = 0
+                except Exception as e:  # noqa: BLE001 -- one bad frame must not end a field session
+                    # Skip it, say so in the session log, keep streaming. Its raw I/Q
+                    # may already be stored under this index, so the index moves on.
+                    proc_fails += 1
+                    index += 1
+                    traceback.print_exc()
+                    self.session.mark(f"processing error, frame skipped: {type(e).__name__}: {e}",
+                                      kind="system")
+                    if proc_fails >= self.MAX_PROC_FAILS:
+                        self._status("error", f"processing failed on {proc_fails} frames in a row "
+                                              f"-- session stopped: {type(e).__name__}: {e}")
+                        break
         finally:
             out = self.session.close(maxhold)
             if sdr is not None:
@@ -2831,7 +2880,9 @@ class TrackPanel(ttk.Frame):
             for ax in (self.ax_r, self.ax_f, self.ax_s):
                 ax.axvline(self.cursor, color="#d62728", lw=1.5, ls="--")
         for ev in self.events:
-            if ev.get("kind") == "system":
+            # Only marks inside the plotted window: drawing all of them cost
+            # ~300 ms per redraw after 300 marks (measured 2026-10-06).
+            if ev.get("kind") == "system" or not (t_end - window <= ev["t_rel"] <= t_end):
                 continue
             tx = ev["t_rel"]
             colour = "#7a3cff" if ev.get("kind") == "burst" else "#0a7a2f"
@@ -2910,11 +2961,16 @@ class LiveRadarTab(ttk.Frame):
         controls = ttk.Frame(self, padding=8)
         controls.pack(fill="x")
         self.param_vars = {}
+        # Settings read once at Start: disabled while a session or replay runs,
+        # so the screen never shows a value that is not the one applied.
+        self._start_only = []
 
         def field(parent_, label, key, default, width=10):
             ttk.Label(parent_, text=label).pack(side="left", padx=(10, 2))
             v = tk.StringVar(value=str(default))
-            ttk.Entry(parent_, textvariable=v, width=width).pack(side="left")
+            e = ttk.Entry(parent_, textvariable=v, width=width)
+            e.pack(side="left")
+            self._start_only.append(e)
             self.param_vars[key] = v
 
         self.start_btn = ttk.Button(controls, text="Start Live", command=self.on_start)
@@ -2936,6 +2992,7 @@ class LiveRadarTab(ttk.Frame):
                            values=list(self.CPI_PRESETS))
         cpi.pack(side="left")
         cpi.bind("<<ComboboxSelected>>", lambda _e: self._on_cpi())
+        self._start_only.append(cpi)
         field(controls, "= samples:", "frame_len", 2_000_000)
         field(controls, "Max Doppler (Hz):", "max_doppler_hz", 2000)
         field(controls, "Max delay (samples):", "max_delay_samples", 300)
@@ -2946,9 +3003,11 @@ class LiveRadarTab(ttk.Frame):
         # and the 300-bin / +/-2000 Hz window searches 47x more bins than a car
         # can occupy. Ticking this rewrites the fields and switches the mask.
         self.short_range_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(controls, text="Short range (car/drone)",
-                        variable=self.short_range_var,
-                        command=self._on_short_range_toggle).pack(side="left", padx=(12, 0))
+        sr = ttk.Checkbutton(controls, text="Short range (car/drone)",
+                             variable=self.short_range_var,
+                             command=self._on_short_range_toggle)
+        sr.pack(side="left", padx=(12, 0))
+        self._start_only.append(sr)
 
         self.short_range_note = ttk.Label(self, text="", foreground="#a8660d",
                                           wraplength=1100, justify="left",
@@ -2959,21 +3018,29 @@ class LiveRadarTab(ttk.Frame):
         cancel_row.pack(fill="x")
         ttk.Label(cancel_row, text="Clutter cancellation:").pack(side="left")
         self.cancel_var = tk.StringVar(value="eca-b")
-        ttk.Combobox(cancel_row, textvariable=self.cancel_var, width=8, state="readonly",
-                      values=["eca-b", "clean", "none"]).pack(side="left", padx=(4, 12))
+        w = ttk.Combobox(cancel_row, textvariable=self.cancel_var, width=8, state="readonly",
+                         values=["eca-b", "clean", "none"])
+        w.pack(side="left", padx=(4, 12))
+        self._start_only.append(w)
         ttk.Label(cancel_row, text="Taps:").pack(side="left")
         self.param_vars["taps"] = tk.StringVar(value="64")
-        ttk.Entry(cancel_row, textvariable=self.param_vars["taps"], width=6).pack(side="left")
+        w = ttk.Entry(cancel_row, textvariable=self.param_vars["taps"], width=6)
+        w.pack(side="left")
+        self._start_only.append(w)
         ttk.Label(cancel_row, text="Batches:").pack(side="left", padx=(10, 2))
         self.param_vars["batches"] = tk.StringVar(value="8")
-        ttk.Entry(cancel_row, textvariable=self.param_vars["batches"], width=6).pack(side="left")
+        w = ttk.Entry(cancel_row, textvariable=self.param_vars["batches"], width=6)
+        w.pack(side="left")
+        self._start_only.append(w)
         # Opt-in: on 2026-09/10 recordings it never helped (0 to -3 dB on an
         # injected echo) -- the repeating part IS the illumination when the
         # cell is quiet, and absent when it is busy. Here to try on replays.
         self.condition_ref_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(cancel_row, variable=self.condition_ref_var,
-                        text="Remove repeating LTE signal from reference (test; cost 0-3 dB "
-                             "on 2026-10 data)").pack(side="left", padx=(12, 0))
+        w = ttk.Checkbutton(cancel_row, variable=self.condition_ref_var,
+                            text="Remove repeating LTE signal from reference (test; cost 0-3 dB "
+                                 "on 2026-10 data)")
+        w.pack(side="left", padx=(12, 0))
+        self._start_only.append(w)
 
         # --- field recording: everything needed to improve this at home -----
         rec_row = ttk.LabelFrame(self, text="Field recording", padding=(8, 4))
@@ -2983,7 +3050,9 @@ class LiveRadarTab(ttk.Frame):
                         command=self._on_record_toggle).pack(side="left")
         ttk.Label(rec_row, text="every").pack(side="left", padx=(4, 2))
         self.record_every_var = tk.StringVar(value="4")
-        ttk.Entry(rec_row, textvariable=self.record_every_var, width=3).pack(side="left")
+        w = ttk.Entry(rec_row, textvariable=self.record_every_var, width=3)
+        w.pack(side="left")
+        self._start_only.append(w)
         ttk.Label(rec_row, text="frames").pack(side="left", padx=(2, 0))
         ttk.Label(rec_row, text="Session label:").pack(side="left", padx=(10, 2))
         self.label_var = tk.StringVar(value="")
@@ -3063,7 +3132,8 @@ class LiveRadarTab(ttk.Frame):
         self._on_cpi()
 
     # -- transport: pause, step, scrub (live and replay) ------------------------
-    HIST_MAX = 1500          # frames kept for scrubbing (~40-70 kB each, slimmed)
+    HIST_MAX = 1500          # frames kept for scrubbing (~25-100 kB each at short range)
+    HIST_MAX_BYTES = 1e9     # ...and at most ~1 GB of them (long-range CAFs are MBs)
 
     def _build_transport(self):
         """Video-style controls over the frames seen so far.
@@ -3200,8 +3270,11 @@ class LiveRadarTab(ttk.Frame):
 
     def _hist_append(self, lf):
         self.hist.append(lf)
-        if len(self.hist) > self.HIST_MAX:
-            drop = 100
+        # Capped by bytes as well as frames: a wide window's CAF is ~1-5 MB.
+        per = lf.frame.caf.magnitude.nbytes + lf.frame.mask.mask.nbytes
+        cap = max(100, min(self.HIST_MAX, int(self.HIST_MAX_BYTES // max(per, 1))))
+        if len(self.hist) > cap:
+            drop = max(1, min(100, cap // 10))
             del self.hist[:drop]
             if self.hist_pos is not None:
                 self.hist_pos = max(0, self.hist_pos - drop)
@@ -3299,6 +3372,10 @@ class LiveRadarTab(ttk.Frame):
         p.update(self.track_panel.kalman_params())
         return p
 
+    def _set_start_only(self, enabled):
+        for w in self._start_only:
+            w.state(["!disabled"] if enabled else ["disabled"])
+
     def _set_session_buttons(self, live):
         for b in self.mark_btns:
             b.configure(state="normal" if live else "disabled")
@@ -3342,6 +3419,7 @@ class LiveRadarTab(ttk.Frame):
         self.worker = LiveStreamWorker(self.app.cfg, params, self.queues,
                                        self.stop_event, self.control, replay=replay)
         self.worker.start()
+        self._set_start_only(False)
         self.start_btn.configure(state="disabled")
         self.replay_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
@@ -3553,6 +3631,7 @@ class LiveRadarTab(ttk.Frame):
         if self.hist:
             self._show(len(self.hist) - 1 if self.hist_pos is None else self.hist_pos)
         self.track_panel.redraw(force=True)
+        self._set_start_only(True)
         self.start_btn.configure(state="normal")
         self.replay_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
@@ -3649,6 +3728,9 @@ class App(tk.Tk):
         self.live_tab.waterfall_panel.roles = cfg.roles
 
     def on_close(self):
+        if getattr(self, "_closing", False):    # a second Quit / signal while closing
+            return
+        self._closing = True
         self.live_tab.shutdown()
         self.calibration_tab.shutdown()
         self.destroy()
@@ -3697,11 +3779,23 @@ def main():
     if args.uri:
         app.cfg.uri = args.uri
         app.refresh_from_config()
-    # A SIGTERM (pkill, logout, a script closing the GUI) shuts down like the
+    # SIGTERM (pkill, logout, a script closing the GUI), SIGINT (Ctrl+C in the
+    # Terminal) and SIGHUP (closing the Terminal window) shut down like the
     # window's close button, so the live session is closed and its sidecar
     # written -- instead of dying mid-session with the last seconds unlisted.
+    # Until 2026-10-07 only SIGTERM was handled: Ctrl+C / SIGHUP exited at once.
     import signal
-    signal.signal(signal.SIGTERM, lambda *_: app.after(0, app.on_close))
+
+    def graceful(*_):
+        try:
+            app.after(0, app.on_close)
+        except tk.TclError:        # the window is already gone
+            pass
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, graceful)
+    # macOS Cmd+Q / the app menu's Quit: without this Tk runs `exit`, which
+    # leaves without on_close (the live session would not be closed).
+    app.createcommand("::tk::mac::Quit", app.on_close)
     if args.live:
         tab = app.live_tab
         app.notebook.select(tab)

@@ -156,8 +156,10 @@ class LiveSession:
         return ev
 
     # -- raw I/Q (worker thread) ---------------------------------------------
-    def write_iq(self, index, t_unix, ch0, ch1):
-        """Store one frame's raw samples. Returns the file name."""
+    def write_iq(self, index, t_unix, ch0, ch1, gap_risk=False):
+        """Store one frame's raw samples. Returns the file name. `gap_risk`:
+        the live view flagged this frame (B210: an overflow cut its burst;
+        LibreSDR: the read fell behind the queue) -- kept for replay/analyze."""
         fname = f"capture_{len(self.files):05d}.npy"
         arr = np.zeros(len(ch0), dtype=dsp.CAPTURE_DTYPE)
         arr["ch0_i"] = np.round(np.real(ch0)).astype(np.int16)
@@ -173,7 +175,7 @@ class LiveSession:
             self.frames.append({"index": int(index), "t_unix": t_unix,
                                 "t_rel": round(t_unix - self.t0, 4),
                                 "offset": self.total_samples, "samples": n,
-                                "file": fname})
+                                "file": fname, "gap_risk": bool(gap_risk)})
             self.total_samples += n
             self.bytes_written += arr.nbytes
             if time.time() - self._last_sidecar > self.SIDECAR_EVERY_S:
@@ -275,19 +277,24 @@ class CaptureReplay:
         self.fs = float(self.meta["sample_rate_hz"])
         self.roles = dsp.capture_roles(self.meta)
         if self.meta.get("frames"):
+            frames = self.meta["frames"]
             self.frame_list = [(fr["offset"], fr["samples"], float(fr["t_rel"]))
-                               for fr in self.meta["frames"]]
+                               for fr in frames]
             self.frame_len = int(self.frame_list[0][1])
+            # The live view's per-frame gap flag (a frame cut by a receive gap
+            # is two pieces spliced together). Recordings made before the
+            # sidecar carried it (until 2026-10-07) have it in frames.jsonl.
+            self.gap_risk = live_gap_flags(capture_dir, self.meta)
         else:
             self.frame_len = int(frame_len)
             total = int(self.meta["total_samples"])
             self.frame_list = [(o, self.frame_len, o / self.fs)
                                for o in range(0, total - self.frame_len + 1, self.frame_len)]
-        # Frames reaching past a capture's gap-free prefix (bring_up.stream_capture
-        # records an estimate) may contain dropped buffers: flag, don't hide.
-        gapfree = self.meta.get("gapfree_samples_estimate")
-        self.gap_risk = [gapfree is not None and off + n > int(gapfree)
-                         for off, n, _t in self.frame_list]
+            # Frames reaching past a capture's gap-free prefix (bring_up.stream_capture
+            # records an estimate) may contain dropped buffers: flag, don't hide.
+            gapfree = self.meta.get("gapfree_samples_estimate")
+            self.gap_risk = [gapfree is not None and off + n > int(gapfree)
+                             for off, n, _t in self.frame_list]
 
     def applied(self):
         m = self.meta
@@ -320,3 +327,25 @@ class CaptureReplay:
         for offset, n, t_rel in self.frame_list:
             ch0, ch1, _ = dsp.load_capture(self.dir, max_samples=n, offset=offset)
             yield ch0, ch1, t_rel
+
+
+def live_gap_flags(capture_dir, meta):
+    """Per recorded frame of a live session (in meta["frames"] order): did the
+    live view flag it as possibly containing a receive gap? From the sidecar,
+    or -- for recordings made before it carried the flag -- from frames.jsonl,
+    matched by I/Q file name (lines cut short by a crash are skipped)."""
+    frames = meta.get("frames") or []
+    if any("gap_risk" in fr for fr in frames):
+        return [bool(fr.get("gap_risk")) for fr in frames]
+    logged = {}
+    path = os.path.join(capture_dir, "frames.jsonl")
+    if os.path.isfile(path):
+        with open(path) as f:
+            for line in f:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("iq_file"):
+                    logged[rec["iq_file"]] = bool(rec.get("gap_risk"))
+    return [logged.get(fr["file"], False) for fr in frames]

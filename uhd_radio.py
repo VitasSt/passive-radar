@@ -581,9 +581,11 @@ class UhdRadio:
         Once per open (the slip is fixed until the next one). Tries the
         configured LO first, then the fallback LOs until two bands give the
         same trusted answer, then retunes back; trusted bands that disagree,
-        or none, give "unverified". Only a WHOLE one-sample slip (|lag| = 1,
-        fractional estimate within 0.35 of it) is corrected: a geometric delay on one tripod or a few metres of cable
-        is a fraction of a sample and must never be "corrected" away.
+        or none, give "unverified". Only a WHOLE one-sample slip with chan0
+        EARLY (lag -1, fractional estimate within 0.35 of it) is corrected: a
+        geometric delay on one tripod or a few metres of cable is a fraction
+        of a sample and must never be "corrected" away, and a +1 lag is a late
+        reflection, not a slip (none was ever measured in that direction).
         Returns a dict; verdict is "aligned", "corrected" or "unverified".
         """
         if self.alignment is not None:
@@ -605,8 +607,14 @@ class UhdRadio:
                 # 1.8 GHz, |rho| 0.3-0.5 came with a phase slope that was
                 # noise (-1.14 on an open that was aligned): |rho| alone
                 # would have mis-corrected it.
+                # Only lags -1 (the slip: chan0 early, the only kind ever
+                # measured on this board) and 0 can be trusted. A clean +1 is
+                # what a surveillance channel dominated by a LATE reflection
+                # looks like on an aligned open (09-30's sky aim peaked at +3);
+                # "correcting" it would put the direct path at lag -1, which
+                # ECA-B cannot cancel. Until 2026-10-07 +1 was trusted too.
                 m["trusted"] = bool(rho_pk >= ALIGN_MIN_RHO and np.isfinite(frac)
-                                    and abs(frac - peak) <= ALIGN_FRAC_TOL and abs(peak) <= 1)
+                                    and abs(frac - peak) <= ALIGN_FRAC_TOL and peak in (-1, 0))
                 # Earliest-arrival evidence of the slip. On one tripod nothing
                 # reaches the surveillance antenna EARLIER than the direct path
                 # reaches the reference -- reflections only arrive later -- so
