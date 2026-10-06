@@ -213,8 +213,10 @@ the short-range NO-GO stands (48 dB short at the old antenna).
    **Target IN** / **Target OUT**, and burst during the pass. Do both
    directions, since the Doppler sign should flip. Try 20 / 30 / 50 km/h;
    below ~13 km/h is inside the notch.
-5. **Static** (label `static-3m`, `-6m`, `-10m`): burst ~30 s with the person
-   out / in / out, pressing Target IN/OUT at each change.
+5. **Static** (label `static-3m`, `-6m`, `-10m`): burst ~25 s with the person
+   out / in / out, pressing Target IN/OUT at each change. (B210: up to ~26.8 s
+   is received gap-free into RAM; longer streams to disk while receiving,
+   which overflowed to the external drive on 2026-09-30.)
 6. Put the site, illuminator bearing and antenna pointing in a note. A photo
    helps.
 
@@ -521,9 +523,14 @@ and MARGINAL.)
 ## 6. `capture` -- record radar I/Q
 
 ```bash
-python3 bring_up.py capture --duration 30 --label walk-3m --note "person walking L to R at 3 m"
+python3 bring_up.py capture --duration 20 --label walk-3m --note "person walking L to R at 3 m"
 ```
 
+- B210: up to ~26.8 s (2 GiB) is received into RAM in one timed burst and
+  written afterwards -- 0 overflows on every field capture; Ctrl-C during it
+  saves nothing. Longer captures (and the LibreSDR) stream as below, and on
+  the B210 that overflowed to the external drive on 2026-09-30 (`capture`
+  prints a NOTE). The default duration is 20 s since 2026-10-07 (was 30).
 - Streams straight to disk. Peak memory is one rx buffer regardless of
   capture length, and Ctrl-C keeps whatever was captured rather than losing
   it. (The old path held everything in RAM: ~2 GB for 40 s, ~6 GB for 120 s.)
