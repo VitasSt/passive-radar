@@ -1387,10 +1387,19 @@ def link_chains(rows, times_s, *, fs, lo_hz=None, min_len=4, delay_tol=1,
             # the predicted step, so a long chain can hold one bin while its
             # own Doppler says it should have crossed several. At 800 ms frames
             # a simulator artefact did that for 13 s at +81 Hz (6 bins implied).
-            pred = abs(float(range_rate_for_doppler_m_s(f, lo_hz))
-                       * (c.times_s[-1] - c.times_s[0]) / delay_bin_m(fs))
-            if pred >= 2.0 and not moves:
-                c.parked = True
+            pred = (float(range_rate_for_doppler_m_s(f, lo_hz))
+                    * (c.times_s[-1] - c.times_s[0]) / delay_bin_m(fs))
+            if abs(pred) >= 2.0 and not moves:
+                # Parked = did NOT follow its Doppler: the wrong way, or under
+                # half of it. Further than predicted, the right way, is a
+                # target whose Doppler grew along the chain -- a car
+                # accelerating out of a turn moved +4.8 bins against +3.4
+                # predicted from its median Doppler (fork E, 2026-10-06) and
+                # was set aside as "fixed structure" until 2026-10-07.
+                t = np.asarray(c.times_s, dtype=float)
+                obs = float(np.polyfit(t, np.asarray(delays, dtype=float), 1)[0]) * (t[-1] - t[0])
+                if not (np.sign(obs) == np.sign(pred) and abs(obs) >= 0.5 * abs(pred)):
+                    c.parked = True
     return kept
 
 
@@ -3024,6 +3033,20 @@ def run_self_tests(verbose=True):
            and sum(len(c) >= 22 for c in targ) >= 3 and on300,
            f"targets {[c.describe(fs_c) for c in targ[:3]]}; set aside "
            f"{[c.describe(fs_c) for c in lte[:1]]}")
+    # A car accelerating away: -60 Hz for 5 s, then its Doppler grows 14 Hz a
+    # frame to -256 Hz. It moves ~7.1 bins; its MEDIAN Doppler (-88 Hz) predicts
+    # 5.8. Until 2026-10-07 that 1.3-bin excess set it aside as "fixed structure".
+    lam_a = 299_792_458.0 / 1827.959e6
+    t_a = np.arange(25) * 0.5
+    f_a = np.array([-60.0] * 11 + [-74.0 - 14 * k for k in range(14)])
+    rng_a = 300.0 + np.concatenate([[0.0], np.cumsum(-lam_a * f_a[:-1] * 0.5)])
+    rows_a = [[(int(round(r / delay_bin_m(10e6))), float(f), 22.0)] for r, f in zip(rng_a, f_a)]
+    ch_a = link_chains(rows_a, list(t_a), fs=10e6, lo_hz=1827.959e6, doppler_res_hz=2.0)
+    targ_a, aside_a = split_lte_chains(ch_a)
+    _check("link_chains keeps a car that migrates FURTHER than its median Doppler predicts "
+           "(accelerating), parked = did not follow",
+           len(targ_a) == 1 and len(targ_a[0]) == 25 and not aside_a,
+           f"targets {[c.describe(10e6) for c in targ_a]}; aside {[c.describe(10e6) for c in aside_a]}")
 
     # --- channel roles -------------------------------------------------------
     r = ChannelRoles(ref_chan=1, surv_chan=0)
@@ -3303,6 +3326,55 @@ def run_self_tests(verbose=True):
     _check("fast CAF and naive reference CAF agree on the peak",
            int(sj) == int(fast.delay_samples[j]),
            f"naive delay {sj}, fast delay {int(fast.delay_samples[j])}")
+
+    def _caf_longhand(ref, surv, fs, d_max, max_dop, oversample=4, min_bins=32):
+        # The pre-2026-09-29 per-delay loop, written out: surv[k] * conj(ref[k - d]),
+        # boxcar-decimated, FFT over blocks, decimation response undone.
+        ref = np.asarray(ref, dtype=np.complex128)
+        surv = np.asarray(surv, dtype=np.complex128)
+        m = min(len(ref), len(surv)) - d_max + 1
+        dec = max(1, int(fs / (oversample * max(max_dop, 1.0))))
+        while m // dec < min_bins and dec > 1:
+            dec //= 2
+        nb = m // dec
+        acc = np.empty((d_max, nb), dtype=np.complex128)
+        for d in range(d_max):
+            prod = (surv[d_max - 1:d_max - 1 + nb * dec]
+                    * np.conj(ref[d_max - 1 - d:d_max - 1 - d + nb * dec]))
+            acc[d] = prod.reshape(nb, dec).sum(axis=1)
+        spec = np.fft.fftshift(np.fft.fft(acc, axis=1), axes=1)
+        dop = np.fft.fftshift(np.fft.fftfreq(nb, d=dec / fs))
+        if dec > 1:
+            den = np.where(dop == 0, 1.0, np.sin(np.pi * dop / fs))
+            resp = np.where(np.abs(np.sin(np.pi * dop / fs)) < 1e-12, dec,
+                            np.sin(np.pi * dop * dec / fs) / den)
+            spec = spec / (np.abs(resp)[None, :] / dec)
+        keep = np.abs(dop) <= max_dop
+        if keep.sum() < 4:
+            keep = np.ones_like(dop, dtype=bool)
+        return np.abs(spec[:, keep]).T, dop[keep]
+
+    worst = 0.0
+    axes_ok = True
+    for d_max, dmax_hz in ((64, 1500.0), (7, 400.0), (300, 2000.0)):
+        fast_k = caf(ref_s, surv_s, fs_s, max_delay_samples=d_max, max_doppler_hz=dmax_hz)
+        slow_k, dop_k = _caf_longhand(ref_s, surv_s, fs_s, d_max, dmax_hz)
+        axes_ok &= bool(np.array_equal(fast_k.doppler_hz, dop_k))
+        worst = max(worst, float(np.max(np.abs(fast_k.magnitude - slow_k)) / np.max(slow_k)))
+    _check("fast CAF MAGNITUDES equal a longhand per-delay CAF (not just the peak)",
+           axes_ok and worst < 1e-10, f"max relative difference {worst:.1e}")
+
+    # The 2 kHz LTE line sits just OUTSIDE a +/-2000 Hz search at 200 ms (the axis
+    # ends at 1996.3 Hz); its notch must still reach in. Until 2026-10-07 it did
+    # not, and 11.5 % of a long-range session's frame peaks sat at +/-1986 Hz.
+    edge = caf(np.ones(2_000_000, np.complex64), np.ones(2_000_000, np.complex64), 10e6,
+               max_delay_samples=300, max_doppler_hz=2000.0)
+    em = build_detection_mask(edge)
+    near = np.abs(edge.doppler_hz) >= 1980.0
+    _check("the 2 kHz LTE line is notched although the window ends just short of it",
+           near.any() and not em.mask[near, :].any(),
+           f"axis ends at {np.abs(edge.doppler_hz).max():.1f} Hz; "
+           f"{int(em.mask[near, :].any(axis=1).sum())} of {int(near.sum())} rows >= 1980 Hz eligible")
 
     # --- Doppler sign convention ---------------------------------------------
     ref_n, surv_n, fs_n = _synth_pcr(n=40000, delay=23, doppler=-300.0, echo_amp=1.0,
