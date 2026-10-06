@@ -32,6 +32,7 @@ import functools
 import json
 import os
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from scipy import linalg as _linalg
@@ -611,6 +612,14 @@ def _solve_regularised(gram, rhs, reg):
         return np.linalg.lstsq(a, rhs, rcond=None)[0]
 
 
+#: ECA-B batches are independent fits, and scipy.fft and np.convolve release
+#: the GIL, so up to this many run side by side. Each batch does exactly the
+#: arithmetic it did in the sequential loop, so the residual is bit-identical
+#: (checked on real B210 and LibreSDR frames, 2026-10-06). Kept below the core
+#: count: the radio reader, Tk and the prefetcher need cores too.
+ECA_B_THREADS = 4
+
+
 def eca_b(ref, surv, n_taps=64, n_batches=8, reg=1e-6):
     """Extensive Cancellation Algorithm, Batch version.
 
@@ -640,12 +649,20 @@ def eca_b(ref, surv, n_taps=64, n_batches=8, reg=1e-6):
 
     residual = np.empty(n, dtype=np.complex128)
     edges = np.linspace(0, n, n_batches + 1).astype(int)
-    for b in range(n_batches):
+
+    def fit(b):
         lo, hi = edges[b], edges[b + 1]
         r, s = ref[lo:hi], surv[lo:hi]
         gram, rhs = _gram_and_rhs(r, s, n_taps)
         w = _solve_regularised(gram, rhs, reg)
         residual[lo:hi] = s - np.convolve(r, w)[: hi - lo]
+
+    if n_batches == 1 or ECA_B_THREADS <= 1:
+        for b in range(n_batches):
+            fit(b)
+    else:
+        with ThreadPoolExecutor(min(n_batches, ECA_B_THREADS)) as ex:
+            list(ex.map(fit, range(n_batches)))      # list(): re-raises a batch's error
 
     before = float(np.sum(np.abs(surv) ** 2))
     after = float(np.sum(np.abs(residual) ** 2))
@@ -801,9 +818,13 @@ def caf(ref, surv, fs, max_delay_samples=300, max_doppler_hz=4000.0,
     seg = decim + d_max - 1                 # ref samples each block needs
     nfft = 1 << int(np.ceil(np.log2(seg)))
     s_blk = surv[d_max - 1: d_max - 1 + used].reshape(n_blocks, decim)
-    r_idx = np.arange(n_blocks)[:, None] * decim + np.arange(seg)[None, :]
+    # Block b needs ref[b*decim : b*decim + seg]: a strided view over the
+    # overlapping windows instead of an index array plus a gathered copy
+    # (~190 MB at 800 ms frames). Same values, bit-identical result.
+    r_blk = np.lib.stride_tricks.sliding_window_view(
+        ref[:(n_blocks - 1) * decim + seg], seg)[::decim]
     xc = _ifft(_fft(s_blk, nfft, axis=1)
-                     * np.conj(_fft(ref[r_idx], nfft, axis=1)), axis=1)
+                     * np.conj(_fft(r_blk, nfft, axis=1)), axis=1)
     # circular lag k of xc pairs s[i] with r[i - k]; delay d is lag d - (d_max-1)
     acc = xc[:, (np.arange(d_max) - (d_max - 1)) % nfft].T      # (d_max, n_blocks)
 
@@ -1035,7 +1056,12 @@ def build_detection_mask(caf_res, *, self_amb=None, self_amb_bin_sigmas=6.0,
             width, per_bin_only = float(subframe_width_hz), False
         else:
             width, per_bin_only = min(natural, hard_cap), natural > hard_cap
-        harmonics = np.arange(1, int(np.abs(dop).max() / subframe_rate_hz) + 1) * subframe_rate_hz
+        # Every harmonic whose notch reaches into the window, not only those
+        # inside it: at 200 ms a +/-2000 Hz search ends at 1996 Hz, so the
+        # 2 kHz line itself lies outside while its skirt (1981-1996 Hz) does
+        # not -- 11 % of the 2026-09-30 long-range frame peaks sat there.
+        reach = np.abs(dop).max() + (0.0 if per_bin_only else width)
+        harmonics = np.arange(1, int(reach / subframe_rate_hz) + 1) * subframe_rate_hz
         kill = np.zeros_like(mask)
         for h in harmonics:
             for signed in (h, -h):
