@@ -56,6 +56,14 @@ a passing car needs 40-50 km/h to clear the notch.
 
 RECORDING (automatic)
 ---------------------
+Webcam (ticked by default): the laptop camera films the scene into the
+session's camera/ folder on the radar's own clock -- the ground truth that
+confirmed the 2026-10-07 bus and truck. Point the laptop with the
+surveillance antenna, keep people out of its view and away from the rig, and
+do NOT open any other camera app while it records (that broke 10-07's video;
+it now restarts itself and logs it). The line under the session line says
+"camera: recording ...". QuickTime cannot play the .mkv files: remux with
+  ffmpeg -i cam_X.mkv -c copy cam_X.mp4
 Every Start writes captures/live_<time>_<label>/: raw I/Q of each frame,
 a per-frame log, and your marks. Untick "Record raw I/Q" while just aiming.
 It switches itself off below 5 GB free.

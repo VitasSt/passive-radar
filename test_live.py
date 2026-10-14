@@ -28,6 +28,7 @@ import time
 
 import project_tmp
 project_tmp.use("test_live")          # temp files on the project drive, never the internal disk
+os.environ.setdefault("PCR_WEBCAM_SOURCE", "testsrc")   # the webcam records ffmpeg's test pattern, never the real camera
 
 import numpy as np
 
@@ -183,6 +184,20 @@ def main():
     sdir = os.path.join(outdir, sessions[0])
     frames = read_jsonl(os.path.join(sdir, "frames.jsonl"))
     events = read_jsonl(os.path.join(sdir, "events.jsonl"))
+    cam_dir = os.path.join(sdir, "camera")
+    cam_files = sorted(f for f in os.listdir(cam_dir) if f.endswith(".mkv")) \
+        if os.path.isdir(cam_dir) else []
+    cam_meta = (json.load(open(os.path.join(cam_dir, "camera_meta.json")))
+                if os.path.exists(os.path.join(cam_dir, "camera_meta.json")) else {})
+    run0 = (cam_meta.get("runs") or [{}])[0]
+    check("webcam recorded into <session>/camera/ and was stopped with the session",
+          cam_files and run0.get("stopped") == "stopped with the session"
+          and run0["t_stop_unix"] - run0["t_start_unix"] > RUN_S - 4,
+          f"{cam_files}; {run0}")
+    cev = [e["text"] for e in events if e["text"].startswith("webcam")]
+    check("the session log says when the webcam started and stopped",
+          any(t.startswith("webcam recording started") for t in cev)
+          and any(t.startswith("webcam stopped") for t in cev), str(cev))
     print(f"  {len(frames)} frames processed; median {np.median([f['proc_ms'] for f in frames]):.0f} ms "
           "processing per frame")
     check("frames processed", len(frames) >= 8, f"{len(frames)}")
@@ -281,6 +296,8 @@ def main():
     check("replay reproduces the Kalman track",
           rframes[-1]["kf"]["status"] == frames[-1]["kf"]["status"]
           and abs(rframes[-1]["kf"]["range_m"] - frames[-1]["kf"]["range_m"]) < 1e-6)
+    check("a replay does not film anything",
+          not os.path.exists(os.path.join(outdir, "replays", rdirs[0], "camera")))
     check("replay did not write raw I/Q again",
           not os.path.exists(os.path.join(outdir, "replays", rdirs[0], "capture_meta.json")))
 

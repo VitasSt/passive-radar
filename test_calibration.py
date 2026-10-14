@@ -28,6 +28,7 @@ import tempfile
 
 import project_tmp
 project_tmp.use("test_calibration")   # temp files on the project drive, never the internal disk
+os.environ.setdefault("PCR_WEBCAM_SOURCE", "off")   # never film anything from a test
 
 
 import bring_up as bu

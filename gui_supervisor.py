@@ -91,6 +91,8 @@ def relaunch_args(state):
         args += ["--max-doppler", str(float(state["max_doppler"]))]
     if state.get("cpi_ms") is not None:
         args += ["--cpi-ms", str(int(round(float(state["cpi_ms"]))))]
+    if state.get("webcam") is False:
+        args.append("--no-webcam")
     return args
 
 
@@ -287,6 +289,10 @@ def _selftest():
             check("relaunch resumes the session's settings",
                   a == ["--live", "--label", "road-V", "--uri", "uhd:type=b200",
                         "--max-delay", "32", "--max-doppler", "400.0", "--cpi-ms", "200"], str(a))
+            check("relaunch keeps the webcam off when it was off, on otherwise",
+                  relaunch_args({"webcam": False})[-1] == "--no-webcam"
+                  and "--no-webcam" not in relaunch_args({"webcam": True})
+                  and "--no-webcam" not in relaunch_args({}))
             check("relaunched child is told why (for its event log)",
                   "SIGABRT" in (runs[1]["restarted"] or "") and "live_x" in runs[1]["restarted"],
                   runs[1]["restarted"])

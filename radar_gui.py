@@ -72,6 +72,7 @@ import bring_up as bu  # reuse the verified dylib bootstrap + hardware layer
 import pcr_dsp as dsp  # the validated, self-tested processing chain
 import live_session    # what the Live tab records, and replaying it
 import gui_supervisor  # relaunches a live session the process died under
+import webcam          # films the scene on the radar's clock: ground truth
 
 
 # =============================================================================
@@ -2007,6 +2008,23 @@ class LiveStreamWorker(threading.Thread):
         except OSError:
             return float("inf")
 
+    def _start_webcam(self):
+        """Film the scene into <session>/camera/ (webcam.py). Never blocks or
+        stops the radar: an unavailable camera is logged and the session goes on."""
+        session = self.session
+
+        def event(text):
+            try:
+                session.mark(text, kind="system")
+            except (OSError, ValueError):     # the session closed under a late event
+                pass
+            self._status("webcam", "camera: " + text)
+        cam = webcam.WebcamRecorder(os.path.join(session.dir, "camera"), on_event=event)
+        cam.start()
+        if cam.state != "recording" and cam.reason:
+            self._status("webcam", f"camera: {cam.state} -- {cam.reason}")
+        return cam
+
     def _report_alignment(self, applied):
         """B210: log this open's channel-slip verdict, and warn on screen when
         it could not be measured (a slipped, uncorrected open puts the direct
@@ -2228,6 +2246,9 @@ class LiveStreamWorker(threading.Thread):
         self._status("configured", applied)
         self._status("session", self.session)
         self._report_alignment(applied)
+        cam = None
+        if self.replay is None and p.get("webcam"):
+            cam = self._start_webcam()
         if frames is None:
             self._setup_queue(sdr, fs)
             frames = _Prefetcher(self._radio_frames(sdr, applied, roles), self.stop_event)
@@ -2422,6 +2443,9 @@ class LiveStreamWorker(threading.Thread):
                                               f"-- session stopped: {type(e).__name__}: {e}")
                         break
         finally:
+            if cam is not None:
+                cam.stop()                  # finalises the segment before the session closes
+                self._status("webcam", f"camera: stopped ({len(cam.segments())} file(s))")
             out = self.session.close(maxhold)
             if sdr is not None:
                 bu.close_sdr(sdr)           # waits for a read in flight, then frees the board
@@ -3109,6 +3133,13 @@ class LiveRadarTab(ttk.Frame):
         w.pack(side="left")
         self._start_only.append(w)
         ttk.Label(rec_row, text="frames").pack(side="left", padx=(2, 0))
+        # The webcam films the scene into <session>/camera/ on the radar's own
+        # clock: on 2026-10-07 that video is what confirmed the bus and truck.
+        self.webcam_var = tk.BooleanVar(
+            value=os.environ.get("PCR_WEBCAM_SOURCE", "camera") != "off")
+        w = ttk.Checkbutton(rec_row, text="Webcam", variable=self.webcam_var)
+        w.pack(side="left", padx=(10, 0))
+        self._start_only.append(w)
         ttk.Label(rec_row, text="Session label:").pack(side="left", padx=(10, 2))
         self.label_var = tk.StringVar(value="")
         ttk.Entry(rec_row, textvariable=self.label_var, width=12).pack(side="left")
@@ -3137,6 +3168,9 @@ class LiveRadarTab(ttk.Frame):
         ttk.Label(self, textvariable=self.status_var, font=("Menlo", 11)).pack(anchor="w", padx=12)
         self.session_var = tk.StringVar(value="")
         ttk.Label(self, textvariable=self.session_var, font=("Menlo", 10),
+                  foreground="#555").pack(anchor="w", padx=12)
+        self.camera_var = tk.StringVar(value="")
+        ttk.Label(self, textvariable=self.camera_var, font=("Menlo", 10),
                   foreground="#555").pack(anchor="w", padx=12)
 
         self.coherence_meter = CoherenceMeter(self)
@@ -3422,6 +3456,7 @@ class LiveRadarTab(ttk.Frame):
             short_range=bool(self.short_range_var.get()),
             condition_ref=bool(self.condition_ref_var.get()),
             label=_safe_label(self.label_var.get()),
+            webcam=bool(self.webcam_var.get()),
         )
         if p["short_range"] and p["cancel"] == "eca-b":
             cap = self._short_range_batches()
@@ -3475,6 +3510,8 @@ class LiveRadarTab(ttk.Frame):
             while not q.empty():
                 q.get_nowait()
         self.track_panel.reset(replay.events() if replay is not None else ())
+        self.camera_var.set("camera: starting..." if replay is None and params.get("webcam")
+                            else "")
         self.worker = LiveStreamWorker(self.app.cfg, params, self.queues,
                                        self.stop_event, self.control, replay=replay)
         self.worker.start()
@@ -3580,6 +3617,8 @@ class LiveRadarTab(ttk.Frame):
                 elif kind == "burst_done":
                     self.session_var.set(payload)
                     self._set_session_buttons(True)
+                elif kind == "webcam":
+                    self.camera_var.set(payload)
                 elif kind == "warning":         # persistent: not overwritten by frames/s
                     self.session_var.set(payload)
                 elif kind == "disk_low":
@@ -3671,6 +3710,7 @@ class LiveRadarTab(ttk.Frame):
             return
         g = self.param_vars
         state = {"live": True, "label": _safe_label(self.label_var.get()) or None,
+                 "webcam": bool(self.webcam_var.get()),
                  "uri": self.app.cfg.uri, "short_range": bool(self.short_range_var.get()),
                  "session_dir": self.session.dir if self.session is not None else None}
         try:
@@ -3826,6 +3866,9 @@ def main():
     ap.add_argument("--cpi-ms", type=int,
                     help="Live: integration time per frame, one of the presets "
                          f"({', '.join(str(int(s * 1000)) for s, _ in LiveRadarTab.CPI_PRESETS.values())})")
+    ap.add_argument("--no-webcam", action="store_true",
+                    help="Live: do not film the scene with the webcam (on by default; "
+                         "recorded into <session>/camera/, see webcam.py)")
     ap.add_argument("--no-supervise", action="store_true",
                     help="run the GUI in this process only (no crash supervisor). By default "
                          "a small parent process relaunches a live session that dies "
@@ -3868,6 +3911,8 @@ def main():
     # macOS Cmd+Q / the app menu's Quit: without this Tk runs `exit`, which
     # leaves without on_close (the live session would not be closed).
     app.createcommand("::tk::mac::Quit", app.on_close)
+    if args.no_webcam:
+        app.live_tab.webcam_var.set(False)
     if args.live:
         tab = app.live_tab
         app.notebook.select(tab)
