@@ -2662,6 +2662,19 @@ def cmd_analyze(args):
         print("  the 2026-09-30 sky bursts). Fixed structure can: a chain parked in one bin at")
         print("  a Doppler that implies motion is suspect -- compare with the self-ambiguity")
         print("  table and the empty-scene controls before calling it a target.")
+    # The track detector the Live tab runs (pcr_dsp.TRACK_DETECTOR, frozen
+    # 2026-10-14): the same chains, allowed to skip 1-2 frames a vehicle's echo
+    # drops out of, minus the notch edge, bin 1 and cells under 12 dB.
+    tracks = dsp.detect_tracks(cells_per_frame, cell_times, fs=fs, lo_hz=lo_hz,
+                               doppler_res_hz=dop_res)
+    print()
+    print(f"TRACK DETECTOR (as on the Live tab; |Doppler| >= "
+          f"{dsp.TRACK_DETECTOR['min_doppler_hz']:.0f} Hz, delay >= "
+          f"{dsp.TRACK_DETECTOR['min_delay_bins']} bins, >= {dsp.TRACK_DETECTOR['min_snr_db']:.0f} dB, "
+          f"seen in >= {dsp.TRACK_DETECTOR['min_hits']} frames, gaps <= "
+          f"{dsp.TRACK_DETECTOR['max_miss']}): {len(tracks)}")
+    for c in tracks[:8]:
+        print(f"    {c.describe(fs)}")
     print()
     print(f"  {maxhold.summary()}")
     print(f"  {history.summary()}")
@@ -2702,6 +2715,8 @@ def cmd_analyze(args):
             "tbd_target_frames": len(hit_t),
             "track_reason": verdict.reason if verdict else None,
             "chains": [c.to_dict() for c in chains],
+            "tracks": [c.to_dict() for c in tracks],
+            "track_detector": dict(dsp.TRACK_DETECTOR),
             "measured_skirt": ({"loss_db": [float(x) for x in measured.loss_db],
                                 "clear_from_bin": measured.clear_from,
                                 "clear_db": measured.clear_db, "frames": measured.n_frames}

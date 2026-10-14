@@ -14,4 +14,11 @@ setups compare fairly whatever the tower's load was.
 - `weight_test.py REL_DB CAPTURE...` -- 1/power weighting of the cancelled
   surveillance (2026-10-02: helps only at low coherence; opt-in `analyze --weight-ms`).
 
+- `track_regression.py` -- replays the multi-target track detector
+  (`pcr_dsp.TRACK_DETECTOR`, frozen 2026-10-14) over the 2026-10-07 sessions and
+  scores it against the webcam ground truth beside the road session: bus and
+  truck tracked, >= 60 % of tracks on a vehicle in view, no track on the sky
+  control or the drone flights. A regression guard, not a validation (the
+  settings were chosen on that session).
+
 For setup comparisons use `capture_metrics.py` (levels / inject) instead.

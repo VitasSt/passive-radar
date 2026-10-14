@@ -1310,7 +1310,7 @@ def top_cells(caf_res, mask, n=5, floor="range", guard=(2, 1), guard_hz=10.0):
 
 
 def link_chains(rows, times_s, *, fs, lo_hz=None, min_len=4, delay_tol=1,
-                doppler_tol_hz=15.0, max_gap_factor=1.5, doppler_res_hz=None):
+                doppler_tol_hz=15.0, max_gap_factor=1.5, doppler_res_hz=None, max_miss=0):
     """Chains of >= min_len consecutive frames through per-frame top cells.
 
     A cell links to the strongest cell of the NEXT frame within doppler_tol_hz
@@ -1329,6 +1329,12 @@ def link_chains(rows, times_s, *, fs, lo_hz=None, min_len=4, delay_tol=1,
     an LTE frame line (k x 100 Hz) and whose range does not migrate as that
     Doppler requires gets `lte_line = k`: still returned, so it can be shown,
     but it is frame structure, not a target (see split_lte_chains).
+
+    `max_miss` > 0 lets a chain skip up to that many frames in which its
+    target has no cell (never across a time gap); min_len then counts the
+    frames it WAS seen in. On the 2026-10-07 road session a bus and a truck
+    came out as 2 and 4 short pieces at max_miss=0: a vehicle's echo drops
+    out of the top cells for a frame or two (see TRACK_DETECTOR).
     """
     n = len(rows)
     if n < min_len:
@@ -1337,13 +1343,13 @@ def link_chains(rows, times_s, *, fs, lo_hz=None, min_len=4, delay_tol=1,
     spacing = np.median(np.diff(t)) if n > 1 else 0.0
     bin_m = delay_bin_m(fs)
 
-    def links(i, cell):
-        if t[i + 1] - t[i] > max_gap_factor * spacing:
+    def links(i, j, cell):
+        if any(t[k + 1] - t[k] > max_gap_factor * spacing for k in range(i, j)):
             return []
         expect = cell[0]
         if lo_hz:
-            expect += float(range_rate_for_doppler_m_s(cell[1], lo_hz)) * (t[i + 1] - t[i]) / bin_m
-        return [c for c in rows[i + 1] if abs(c[0] - expect) <= delay_tol + 0.5
+            expect += float(range_rate_for_doppler_m_s(cell[1], lo_hz)) * (t[j] - t[i]) / bin_m
+        return [c for c in rows[j] if abs(c[0] - expect) <= delay_tol + 0.5
                 and abs(c[1] - cell[1]) <= doppler_tol_hz]
 
     chains = []
@@ -1351,11 +1357,15 @@ def link_chains(rows, times_s, *, fs, lo_hz=None, min_len=4, delay_tol=1,
         for cell in rows[i0]:
             frames, cells, i = [i0], [cell], i0
             while i + 1 < n:
-                nxt = links(i, cells[-1])
+                nxt = []
+                for j in range(i + 1, min(n, i + 2 + max_miss)):
+                    nxt = links(i, j, cells[-1])
+                    if nxt:
+                        break
                 if not nxt:
                     break
                 cells.append(max(nxt, key=lambda c: c[2]))
-                i += 1
+                i = j
                 frames.append(i)
             if len(cells) >= min_len:
                 chains.append(Chain(frames, [float(t[f]) for f in frames], cells))
@@ -1408,6 +1418,82 @@ def split_lte_chains(chains):
     LTE frame line, or not migrating in range as their Doppler requires)."""
     return ([c for c in chains if not (c.lte_line or c.parked)],
             [c for c in chains if c.lte_line or c.parked])
+
+
+# The multi-target track detector, FROZEN 2026-10-14. Chosen on the
+# 2026-10-07 road session, where a webcam on the same clock gave every
+# vehicle's pass: with these settings a bus and a truck each came out as one
+# track, 75 % of the session's tracks coincided with a vehicle in view with
+# the right Doppler sign (27 % by chance), and the empty-sky control and the
+# drone flights of the same day gave none outside the LTE lines. Because they
+# were chosen on that session, the next camera session is the real test --
+# change them only with new ground-truthed data, and say so.
+TRACK_DETECTOR = {
+    "min_doppler_hz": 55.0,    # 10 Hz clear of the 45 Hz short-range notch: the notch-edge
+                               # cells held most false chains on 2026-10-07
+    "min_delay_bins": 2,       # bin 1 (30 m) is the residual direct-path skirt
+    "min_snr_db": 12.0,
+    "min_hits": 5,             # frames a track must be SEEN in
+    "max_miss": 2,             # frames it may vanish for in between
+    "delay_tol": 1,
+    "doppler_tol_hz": 20.0,
+}
+
+
+def track_cells(cells, *, min_doppler_hz, min_delay_bins, min_snr_db, **_):
+    """The (delay, doppler_hz, snr_db) cells the track detector may use."""
+    return [c for c in cells if abs(c[1]) >= min_doppler_hz and c[0] >= min_delay_bins
+            and c[2] >= min_snr_db]
+
+
+def detect_tracks(rows, times_s, *, fs, lo_hz, doppler_res_hz=None, settings=None):
+    """Target-like tracks through per-frame top cells (TRACK_DETECTOR settings):
+    link_chains with frame-skipping, minus chains parked on an LTE line or not
+    following their own Doppler. Longest first. analyze and the Live tab both
+    call this, so a replay and a live run report the same tracks."""
+    s = dict(TRACK_DETECTOR, **(settings or {}))
+    kept = [track_cells(r, **s) for r in rows]
+    chains = link_chains(kept, times_s, fs=fs, lo_hz=lo_hz, min_len=s["min_hits"],
+                         delay_tol=s["delay_tol"], doppler_tol_hz=s["doppler_tol_hz"],
+                         doppler_res_hz=doppler_res_hz, max_miss=s["max_miss"])
+    return split_lte_chains(chains)[0]
+
+
+class ChainTracker:
+    """The track detector, frame by frame: keeps the last `window_s` seconds of
+    top cells and reports the tracks still alive at the newest frame (seen in
+    it or within max_miss frames before it). Unlike TrackBeforeDetect, which
+    follows ONE peak per frame and lost every vehicle on 2026-10-07 to the
+    background structure it kept hopping to, this follows every cell that
+    persists with its own kinematics."""
+
+    def __init__(self, lo_hz, fs, doppler_res_hz=None, window_s=15.0, settings=None):
+        self.lo_hz, self.fs = lo_hz, fs
+        self.doppler_res_hz = doppler_res_hz
+        self.window_s = window_s
+        self.settings = dict(TRACK_DETECTOR, **(settings or {}))
+        self._t = deque()
+        self._rows = deque()
+
+    def reset(self):
+        self._t.clear()
+        self._rows.clear()
+
+    def update(self, t, cells, doppler_res_hz=None):
+        """Add one frame's top cells; return the tracks alive at this frame."""
+        if doppler_res_hz:
+            self.doppler_res_hz = doppler_res_hz
+        self._t.append(float(t))
+        self._rows.append(track_cells(cells, **self.settings))
+        while self._t and self._t[0] < t - self.window_s:
+            self._t.popleft()
+            self._rows.popleft()
+        if not any(self._rows):
+            return []
+        tracks = detect_tracks(list(self._rows), list(self._t), fs=self.fs, lo_hz=self.lo_hz,
+                               doppler_res_hz=self.doppler_res_hz, settings=self.settings)
+        newest = len(self._rows) - 1
+        return [c for c in tracks if c.frames[-1] >= newest - self.settings["max_miss"]]
 
 
 # =============================================================================
@@ -3047,6 +3133,55 @@ def run_self_tests(verbose=True):
            "(accelerating), parked = did not follow",
            len(targ_a) == 1 and len(targ_a[0]) == 25 and not aside_a,
            f"targets {[c.describe(10e6) for c in targ_a]}; aside {[c.describe(10e6) for c in aside_a]}")
+
+    # --- the track detector (TRACK_DETECTOR, detect_tracks, ChainTracker) ----
+    # A car whose echo drops out of the top cells for 1-2 frames at a time:
+    # max_miss=0 breaks it into pieces, the detector's max_miss=2 keeps one.
+    t_m = np.arange(30) * 0.24
+    drop = {4, 9, 10, 16, 21, 22}
+    rows_m = [noise_cells(2) + ([] if k in drop else [car(420.0, -11.0, x)])
+              for k, x in enumerate(t_m)]
+    pieces = [c for c in link_chains(rows_m, t_m, fs=fs_c, lo_hz=lo_c)
+              if np.median([x[1] for x in c.cells]) > 40]
+    bridged = [c for c in link_chains(rows_m, t_m, fs=fs_c, lo_hz=lo_c, max_miss=2)
+               if np.median([x[1] for x in c.cells]) > 40]
+    _check("link_chains(max_miss=2) keeps a car through 1-2 frame drop-outs as ONE chain; "
+           "max_miss=0 (the default) still breaks it",
+           len(bridged) == 1 and len(bridged[0]) == 24 and len(pieces) >= 2
+           and max(len(c) for c in pieces) < 24,
+           f"max_miss=0: {[len(c) for c in pieces]}; max_miss=2: {[len(c) for c in bridged]}")
+    tg_m = t_m.copy()
+    tg_m[15:] += 3.0
+    _check("link_chains(max_miss=2) still does not bridge a time gap",
+           all(len(c) <= 13 for c in link_chains(rows_m, tg_m, fs=fs_c, lo_hz=lo_c, max_miss=2)))
+    # What the 2026-10-07 road session showed as false chains: cells held at the
+    # notch edge (+/-45-50 Hz) and in bin 1 (30 m). The detector ignores both,
+    # and cells under 12 dB; a +80 Hz car at 13 dB is kept.
+    t_e = np.arange(20) * 0.24
+    rows_e = [[(11, 47.0, 22.0), (1, 70.0, 20.0), (8, -90.0, 11.0),
+               car(500.0, -lam * 80.0, x)[:2] + (13.0,)] for x in t_e]
+    det_e = detect_tracks(rows_e, t_e, fs=fs_c, lo_hz=lo_c, doppler_res_hz=5.0)
+    _check("detect_tracks ignores notch-edge (47 Hz), bin-1 and sub-12 dB cells, keeps a +80 Hz car",
+           len(det_e) == 1 and abs(np.median([x[1] for x in det_e[0].cells]) - 80) < 8,
+           f"{[c.describe(fs_c) for c in det_e]}")
+    # Frame by frame: nothing before 5 sightings, alive while seen (or within
+    # 2 frames), gone after; and noise alone almost never makes a track.
+    trk = ChainTracker(lo_c, fs_c, doppler_res_hz=5.0)
+    alive = []
+    for k in range(40):
+        cells = noise_cells(3) + ([car(450.0, -12.0, (k - 10) * 0.24)] if 10 <= k < 25 else [])
+        alive.append(bool(trk.update(k * 0.24, cells)))
+    first = alive.index(True) if any(alive) else None
+    _check("ChainTracker: a car seen from frame 10 is reported from its 5th sighting (frame 14), "
+           "while it lasts, and not 3 frames after it is gone",
+           first == 14 and all(alive[14:25]) and not any(alive[28:]),
+           f"alive at frames {[k for k, a in enumerate(alive) if a]}")
+    false_frames = 0
+    for _ in range(10):
+        trk = ChainTracker(lo_c, fs_c, doppler_res_hz=5.0)
+        false_frames += sum(bool(trk.update(k * 0.24, noise_cells(5))) for k in range(300))
+    _check("ChainTracker: 3000 frames of 5 random cells (10-15 dB) light a track on < 1 % of frames",
+           false_frames < 30, f"{false_frames} frames")
 
     # --- channel roles -------------------------------------------------------
     r = ChannelRoles(ref_chan=1, surv_chan=0)

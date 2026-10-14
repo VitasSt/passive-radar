@@ -1908,6 +1908,28 @@ class LiveFrame:
     lo_hz: float
     floor: str = "range"
     gap_risk: bool = False
+    tracks: list = dataclasses.field(default_factory=list)   # ChainTracker: alive tracks
+
+
+def _tracks_text(tracks):
+    """Side-panel / detector-row text for the alive tracks, strongest echo first."""
+    if not tracks:
+        return "no tracks"
+    lines = [f"TRACKS: {len(tracks)}"]
+    for k, t in enumerate(tracks[:3]):
+        lines.append(f"T{k + 1} {t['range_m']:.0f} m {t['doppler_hz']:+.0f} Hz, "
+                     f"{t['hits']} frames")
+    return "\n".join(lines)
+
+
+def _track_summary(chain, fs, t_now):
+    """One alive ChainTracker track as logged and drawn: where its latest cell
+    is, how long it has been followed, and how many frames it was seen in."""
+    d, f, snr = chain.cells[-1]
+    return {"delay": int(d), "range_m": float(d * dsp.delay_bin_m(fs)), "doppler_hz": float(f),
+            "snr_db": float(snr), "peak_db": float(chain.peak_snr_db), "hits": len(chain),
+            "since_s": round(float(t_now - chain.times_s[0]), 2),
+            "age_s": round(float(t_now - chain.times_s[-1]), 2)}
 
 
 class LiveStreamWorker(threading.Thread):
@@ -2215,6 +2237,10 @@ class LiveStreamWorker(threading.Thread):
         tbd = dsp.TrackBeforeDetect(n_frames=6, min_hits=4,
                                     snr_threshold_db=ctl.snr_threshold_db)
         tbd.set_kinematics(lo_hz, fs)
+        # The multi-target track detector (pcr_dsp.TRACK_DETECTOR): follows every
+        # top cell that persists with its own kinematics. TBD follows one peak a
+        # frame and lost the 2026-10-07 bus and truck to background structure.
+        chain_tracker = dsp.ChainTracker(lo_hz, fs)
         kf = None
         maxhold = dsp.MaxHold()
         trail = collections.deque(maxlen=40)
@@ -2321,6 +2347,7 @@ class LiveStreamWorker(threading.Thread):
                             confirm_hits=p["kf_confirm_hits"])
                         ctl.reset_track = False
                         trail.clear()
+                        chain_tracker.reset()
                     kf.snr_threshold_db = ctl.snr_threshold_db
                     kst = kf.update(t_rel, frame.detection)
                     if kst.status != "none":
@@ -2335,6 +2362,11 @@ class LiveStreamWorker(threading.Thread):
                         t_maxhold = time.time()
 
                     det = frame.detection
+                    top = live_session.top_peaks(frame, floor=ctl.floor)
+                    alive = chain_tracker.update(
+                        t_rel, [(c["delay"], c["doppler_hz"], c["snr_db"]) for c in top],
+                        doppler_res_hz=frame.caf.doppler_resolution_hz)
+                    tracks = [_track_summary(c, fs, t_rel) for c in alive]
                     rec = {
                         "i": index, "t_rel": round(t_rel, 4), "t_unix": t0 + t_rel,
                         "coherence": frame.coherence.value,
@@ -2345,7 +2377,8 @@ class LiveStreamWorker(threading.Thread):
                         "det": ({"delay": det.delay_samples, "range_m": det.range_m,
                                  "doppler_hz": det.doppler_hz, "snr_db": det.snr_db}
                                 if det else None),
-                        "top": live_session.top_peaks(frame, floor=ctl.floor),
+                        "top": top,
+                        "tracks": tracks,
                         "snr_threshold_db": ctl.snr_threshold_db,
                         "floor": ctl.floor,
                         "tbd": {"confirmed": verdict.confirmed, "reason": verdict.reason},
@@ -2360,7 +2393,7 @@ class LiveStreamWorker(threading.Thread):
                     self.q["track"].put(rec)
                     self.q["hist"].put(LiveFrame(
                         index, t_rel, _slim(frame), verdict, kst, list(trail), lo_hz, ctl.floor,
-                        info.get("gap_risk", False)))
+                        info.get("gap_risk", False), tracks))
                     gaps += info.get("gap_risk", False)
 
                     index += 1
@@ -2532,6 +2565,12 @@ class RangeDopplerPanel(ttk.Frame):
         self.target_label = tk.Label(side, textvariable=self.target_var, font=("Menlo", 18, "bold"),
                                       fg="white", bg="#555", width=14)
         self.target_label.pack(pady=6)
+        # The multi-target track detector: every echo that persists with its
+        # own kinematics (bus and truck, 2026-10-07), not just the strongest.
+        self.tracks_var = tk.StringVar(value="no tracks")
+        self.tracks_label = tk.Label(side, textvariable=self.tracks_var, font=("Menlo", 11, "bold"),
+                                     fg="white", bg="#555", width=27, justify="left", anchor="w")
+        self.tracks_label.pack(pady=(0, 6))
         self.track_var = tk.StringVar(value="no track yet")
         ttk.Label(side, textvariable=self.track_var, justify="left", wraplength=210,
                   foreground="#555").pack(anchor="w", pady=(0, 8))
@@ -2548,6 +2587,7 @@ class RangeDopplerPanel(ttk.Frame):
         ).pack(anchor="w", pady=(10, 0))
 
     GLOBAL_FLOOR_THRESHOLD_DB = 12.0
+    MAX_TRACK_LABELS = 4
 
     def _on_full_draw(self, _event):
         self._blit_ready = True
@@ -2598,6 +2638,10 @@ class RangeDopplerPanel(ttk.Frame):
         self.im = None
         self.mask_im = None
         (self.peak_pt,) = self.ax.plot([], [], "o", ms=13, mfc="none", mec="white", mew=1.8)
+        # Alive tracks from the multi-target track detector (orange squares).
+        (self.track_pts,) = self.ax.plot([], [], "s", ms=16, mfc="none", mec="#ff9100", mew=2.2)
+        self.track_txts = [self.ax.text(0, 0, "", color="#ff9100", fontsize=9, fontweight="bold",
+                                        ha="left", va="bottom") for _ in range(self.MAX_TRACK_LABELS)]
         (self.trail_ln,) = self.ax.plot([], [], "-", color="#00e5ff", lw=1.5, alpha=0.8)
         (self.kf_pt,) = self.ax.plot([], [], "P", ms=11, color="#00e5ff", mec="black", mew=0.8)
         self.status_txt = self.ax.text(0.01, 0.99, "", transform=self.ax.transAxes, va="top",
@@ -2685,6 +2729,15 @@ class RangeDopplerPanel(ttk.Frame):
         else:
             self.trail_ln.set_data([], [])
             self.kf_pt.set_data([], [])
+        trk = lf.tracks or []
+        self.track_pts.set_data([t["range_m"] / scale for t in trk], [t["doppler_hz"] for t in trk])
+        for k, txt in enumerate(self.track_txts):
+            if k < len(trk):
+                t = trk[k]
+                txt.set_position((t["range_m"] / scale, t["doppler_hz"] + 12))
+                txt.set_text(f"T{k + 1} {t['snr_db']:.0f} dB")
+            else:
+                txt.set_text("")
         if new_axes:                   # keep the user's zoom otherwise
             self.ax.set_xlim(x0, x1)
             self.ax.set_ylim(y0, y1)
@@ -2694,6 +2747,8 @@ class RangeDopplerPanel(ttk.Frame):
                                  + ("   POSSIBLE GAP: host fell behind the radio" if lf.gap_risk else ""))
         self.status_txt.set_color("#ff6b6b" if lf.gap_risk else "white")
 
+        self.tracks_var.set(_tracks_text(trk))
+        self.tracks_label.configure(bg="#c25e00" if trk else "#555")
         verdict = lf.verdict
         if verdict.confirmed:
             self.target_var.set("TARGET")
@@ -2733,7 +2788,7 @@ class RangeDopplerPanel(ttk.Frame):
             return
         self.im.set_clim(*self._drawn_clim)    # keep image and colour bar in agreement
         for artist in (self.im, self.mask_im, self.trail_ln, self.peak_pt, self.kf_pt,
-                       self.status_txt):
+                       self.track_pts, *self.track_txts, self.status_txt):
             self.ax.draw_artist(artist)
         self.canvas.blit(self.ax.bbox)
 
@@ -3096,6 +3151,10 @@ class LiveRadarTab(ttk.Frame):
         self.target_mini = tk.Label(det_row, textvariable=self.target_mini_var, width=8,
                                     font=("Menlo", 13, "bold"), fg="white", bg="#555")
         self.target_mini.pack(side="left")
+        self.tracks_mini_var = tk.StringVar(value="--")
+        self.tracks_mini = tk.Label(det_row, textvariable=self.tracks_mini_var, width=10,
+                                    font=("Menlo", 13, "bold"), fg="white", bg="#555")
+        self.tracks_mini.pack(side="left", padx=(6, 0))
         self.det_line_var = tk.StringVar(value="")
         ttk.Label(det_row, textvariable=self.det_line_var, font=("Menlo", 10)).pack(
             side="left", padx=8)
@@ -3595,10 +3654,14 @@ class LiveRadarTab(ttk.Frame):
         self.rd_panel._read_threshold()
         self.target_mini_var.set("TARGET" if v.confirmed else "clear")
         self.target_mini.configure(bg="#0a7a2f" if v.confirmed else "#555")
+        trk = lf.tracks or []
+        self.tracks_mini_var.set(f"TRACKS {len(trk)}" if trk else "no tracks")
+        self.tracks_mini.configure(bg="#c25e00" if trk else "#555")
         kal = (f"Kalman {k.status}: {k.range_m:.0f} m, {k.doppler_hz:+.0f} Hz, "
                f"{-k.range_rate_m_s * 3.6:+.0f} km/h closing"
                if k.status != "none" else "Kalman: no track")
-        self.det_line_var.set(f"{kal}   |   {v.reason}")
+        tl = ("   |   " + _tracks_text(trk).replace("\n", "; ")) if trk else ""
+        self.det_line_var.set(f"{kal}   |   {v.reason}{tl}")
 
     def _supervisor_state(self, live):
         """Tell the crash supervisor (gui_supervisor.py) whether a live radio

@@ -275,6 +275,9 @@ def main():
                and abs(a["det"]["doppler_hz"] - b["det"]["doppler_hz"]) < 1e-6)
     check("replay reproduces the live peaks exactly", same == len(frames),
           f"{same}/{len(frames)}")
+    check("replay reproduces the track detector exactly",
+          all(a.get("tracks", []) == b.get("tracks", []) for a, b in zip(frames, rframes)),
+          f"{sum(bool(a.get('tracks')) for a in frames)} live frames with tracks")
     check("replay reproduces the Kalman track",
           rframes[-1]["kf"]["status"] == frames[-1]["kf"]["status"]
           and abs(rframes[-1]["kf"]["range_m"] - frames[-1]["kf"]["range_m"]) < 1e-6)
@@ -286,8 +289,14 @@ def main():
     tab.cpi_var.set("200 ms (5 Hz)")
     tab._on_cpi()
     tab.label_var.set("cpi200")
-    RADIO.add_target(TARGET_RANGE_M, TARGET_RDOT, amp=0.03)
-    ok = run_live(app, tab, [(0.0, tab.on_start), (9.0, tab.on_stop)], timeout=60)
+    # 14 m/s closing = +85 Hz: clear of the track detector's 55 Hz floor (the
+    # 9 m/s car of the other sections sits exactly on it).
+    RADIO.add_target(TARGET_RANGE_M, -14.0, amp=0.03)
+    seen = {}
+    ok = run_live(app, tab, [(0.0, tab.on_start),
+                             (8.5, lambda: seen.update(mini=tab.tracks_mini_var.get(),
+                                                       line=tab.det_line_var.get())),
+                             (9.0, tab.on_stop)], timeout=60)
     cdir = os.path.join(outdir, [d for d in os.listdir(outdir) if d.endswith("_cpi200")][0])
     cfr = read_jsonl(os.path.join(cdir, "frames.jsonl"))
     cev = [e["text"] for e in read_jsonl(os.path.join(cdir, "events.jsonl"))]
@@ -314,6 +323,22 @@ def main():
     check("5 Hz Doppler cells put the car within one cell of its true Doppler",
           len(late) > 0 and all(abs(f["det"]["doppler_hz"] - fd_true) <= 5.5 for f in late),
           f"{[round(f['det']['doppler_hz'], 1) for f in late]} vs {fd_true:.1f} Hz")
+    late_c = [f for f in cfr if f["t_rel"] > 4.0]
+    on_car = [f for f in late_c
+              if any(abs(t["doppler_hz"] - fd_true) <= 15 for t in f.get("tracks", []))]
+    check("track detector (Live tab) follows the car at 200 ms frames, correct Doppler sign",
+          late_c and len(on_car) >= 0.7 * len(late_c) and fd_true > 0,
+          f"{len(on_car)}/{len(late_c)} frames, car at {fd_true:+.0f} Hz")
+    t_end = [t for t in cfr[-1].get("tracks", []) if abs(t["doppler_hz"] - fd_true) <= 15]
+    r_true = TARGET_RANGE_M - 14.0 * (cfr[-1]["t_unix"] - RADIO.target["t0"])
+    check("...its logged range within 2 delay bins of truth",
+          t_end and abs(t_end[0]["range_m"] - r_true) <= 60,
+          f"{t_end[0]['range_m'] if t_end else None} m vs {r_true:.0f} m true")
+    stray = [t for f in late_c for t in f.get("tracks", []) if abs(t["doppler_hz"] - fd_true) > 15]
+    check("...and no track anywhere else", not stray, f"{stray[:3]}")
+    check("always-visible row shows TRACKS while the car is followed",
+          seen.get("mini", "").startswith("TRACKS") and "T1" in seen.get("line", ""),
+          f"{seen.get('mini')!r}; {seen.get('line', '')[-60:]!r}")
     tab.cpi_var.set("50 ms (20 Hz)")
     tab._on_cpi()
 

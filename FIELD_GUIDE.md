@@ -30,12 +30,16 @@ READING THE SCREEN
 ------------------
 Coherence meter   green >= 0.7 good | amber 0.5-0.7 | red < 0.5 = nothing
                   can be detected. Re-aim the reference, don't blame software.
-TARGET row        the detector's verdict (the only thing that says TARGET),
-                  plus the Kalman track. Visible from every view.
+TARGET row        TARGET = track-before-detect on the single strongest peak;
+                  TRACKS n (orange) = the multi-target track detector: echoes
+                  that persist and move as their Doppler says. On 2026-10-07 it
+                  followed a bus and a truck that TARGET never lit. Both are
+                  visible from every view, plus the Kalman track.
 Range-Doppler     x = bistatic range (m), y = Doppler (Hz), right axis =
                   closing rate (km/h). Positive = getting closer.
                   grey = ignored bins, white ring = strongest peak,
-                  cyan = Kalman track (an estimate, not a detection).
+                  cyan = Kalman track (an estimate, not a detection),
+                  orange squares T1..T4 = live tracks (TRACKS).
                   Colours = dB above each range bin's own background
                   ("Per-range floor", threshold 14.5 dB), so the busy
                   0-600 m clutter band no longer wins every frame.
