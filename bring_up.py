@@ -2883,7 +2883,7 @@ def cmd_livecheck(args):
               f"{', '.join(f'{m} ms' for m in safe)}.")
     else:
         print("  No preset was gap-free. Check the link (1 Gb/s?), close other apps, and")
-        print("  consider a lower sample rate. Record the table above in CLAUDE.md.")
+        print("  consider a lower sample rate.")
 
 
 def _livecheck_uhd(sdr, fs, n_frames):
@@ -2937,7 +2937,7 @@ def build_parser():
     p = argparse.ArgumentParser(
         prog="bring_up.py",
         description=(
-            "LibreSDR / B210 Kintex-7 (AD9361 2x2 MIMO) bring-up & diagnostics for a passive "
+            "USRP B210 Kintex-7 (AD9361 2x2 MIMO) bring-up & diagnostics for a passive "
             "coherent radar front end. Run order: sweep -> gains -> mapping -> coherence."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
@@ -3062,7 +3062,7 @@ def build_parser():
     an.add_argument("--condition-ref", action="store_true",
                      help="remove the reference's 10 ms-periodic LTE signal from the copy the CAF "
                           "uses (ECA-B still models the full reference; pcr_dsp."
-                          "periodic_reference_part). Opt-in -- see CLAUDE.md for what it does "
+                          "periodic_reference_part). Opt-in -- its docstring says what it does "
                           "and does not change on real captures")
     an.add_argument("--weight-ms", type=float, default=0.0,
                      help="weight the cancelled surveillance by 1/(its power) per this many ms "

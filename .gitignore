@@ -1,12 +1,14 @@
 __pycache__/
 *.pyc
 .DS_Store
-.claude/settings.local.json
 
-# Raw field captures: large binary I/Q data + JSON sidecars, not source.
-# Tracked in the field report / CLAUDE.md instead of git.
+# Raw field recordings: large binary I/Q data, not source.
 captures/
-graphify-out/
 
-# Temporary files (tests, scratch work) -- kept on the NVMe, never the internal disk.
+# Temporary files (tests, scratch work)
 .tmp/
+
+# Local notes and tool output
+CLAUDE.md
+.claude/
+graphify-out/
